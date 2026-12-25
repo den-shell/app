@@ -1,0 +1,103 @@
+<script client>
+import type { DenTerminalPalette, DenThemeColors } from '../den/appearance'
+import type { DenPreferences, DenSessionInfo, DenSharedActions } from '../den/den-client'
+import type { PaneLeaf, SplitNode, WorkspaceTab } from '../den/split-tree'
+import { collectPanes, findPane } from '../den/split-tree'
+
+const tab = useReactiveProp<WorkspaceTab | null>('tab', null)
+const sessions = useReactiveProp<DenSessionInfo[]>('sessions', [])
+const wsToken = useReactiveProp<string>('wsToken', '')
+const theme = useReactiveProp<Partial<DenThemeColors>>('theme', {})
+const terminalPalette = useReactiveProp<DenTerminalPalette | null>('terminalPalette', null)
+const prefs = useReactiveProp<Partial<DenPreferences>>('prefs', {})
+const findOpen = useReactiveProp<boolean>('findOpen', false)
+const actions = useReactiveProp<Partial<DenSharedActions>>('actions', {})
+
+const root = derived<SplitNode | null>(() => tab()?.root ?? null)
+const zoomedPane = derived<PaneLeaf | null>(() => {
+  const t = tab()
+  if (!t?.zoomedPaneId || !t.root) return null
+  return findPane(t.root, t.zoomedPaneId)
+})
+
+const isSplit = derived<boolean>(() => !zoomedPane() && root()?.kind === 'split')
+const splitOrientation = derived<'horizontal' | 'vertical'>(() => {
+  const r = root()
+  return r?.kind === 'split' ? r.orientation : 'vertical'
+})
+const firstPanes = derived<PaneLeaf[]>(() => {
+  const r = root()
+  return r?.kind === 'split' ? collectPanes(r.first) : []
+})
+const secondPanes = derived<PaneLeaf[]>(() => {
+  const r = root()
+  return r?.kind === 'split' ? collectPanes(r.second) : []
+})
+const singlePane = derived<PaneLeaf | null>(() => {
+  const z = zoomedPane()
+  if (z) return z
+  const r = root()
+  return r?.kind === 'pane' ? r : null
+})
+
+function sessionFor(pane: PaneLeaf | null): DenSessionInfo | null {
+  if (!pane) return null
+  return (sessions() ?? []).find(s => s.id === pane.sessionId && (s.hostId || 'local') === (pane.hostId || 'local')) ?? null
+}
+</script>
+
+<View class="flex flex-1 flex-col gap-2 p-2 min-h-0 min-w-0" testID="den-split-stage">
+  <DenPane
+    :if="singlePane()"
+    :pane="singlePane()"
+    :session="sessionFor(singlePane())"
+    :active="true"
+    :zoomed="Boolean(zoomedPane())"
+    :wsToken="wsToken()"
+    :theme="theme()"
+    :terminalPalette="terminalPalette()"
+    :prefs="prefs()"
+    :findOpen="findOpen()"
+    :actions="actions()"
+  />
+
+  <SplitView
+    :if="isSplit()"
+    class="flex flex-1 gap-2 min-h-0 min-w-0"
+    :class="splitOrientation() === 'horizontal' ? 'flex-col' : 'flex-row'"
+    :orientation="splitOrientation()"
+  >
+    <View class="flex flex-1 flex-col gap-2 min-h-0 min-w-0">
+      <DenPane
+        :for="p in firstPanes()"
+        :key="p.paneId"
+        :pane="p"
+        :session="sessionFor(p)"
+        :active="tab()?.activePaneId === p.paneId"
+        :zoomed="false"
+        :wsToken="wsToken()"
+        :theme="theme()"
+        :terminalPalette="terminalPalette()"
+        :prefs="prefs()"
+        :findOpen="findOpen()"
+        :actions="actions()"
+      />
+    </View>
+    <View class="flex flex-1 flex-col gap-2 min-h-0 min-w-0">
+      <DenPane
+        :for="p in secondPanes()"
+        :key="p.paneId"
+        :pane="p"
+        :session="sessionFor(p)"
+        :active="tab()?.activePaneId === p.paneId"
+        :zoomed="false"
+        :wsToken="wsToken()"
+        :theme="theme()"
+        :terminalPalette="terminalPalette()"
+        :prefs="prefs()"
+        :findOpen="findOpen()"
+        :actions="actions()"
+      />
+    </View>
+  </SplitView>
+</View>

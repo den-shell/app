@@ -1,0 +1,110 @@
+import { afterAll, describe, expect, it } from 'bun:test'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { createDenNativeAgent } from '../app/Desktop/NativeAgent'
+import { resolveDendBinary } from '../app/Desktop/dend-manager'
+
+const dendBin = resolveDendBinary()
+
+describe('Den NativeAgent integration', () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'den-agent-int-'))
+  const sockPath = join(workDir, 'dend.sock')
+  const statePath = join(workDir, 'workspace.json')
+  let dendPid: number | null = null
+  let server: ReturnType<typeof Bun.serve> | null = null
+  let agent: ReturnType<typeof createDenNativeAgent> | null = null
+
+  afterAll(() => {
+    try { agent?.dispose() } catch {}
+    try { server?.stop(true) } catch {}
+    if (dendPid) {
+      try { process.kill(-dendPid, 'SIGKILL') } catch {}
+      try { process.kill(dendPid, 'SIGKILL') } catch {}
+    }
+    rmSync(workDir, { recursive: true, force: true })
+  })
+
+  it('serves hosts, layout, preferences, snippets, and pairing endpoints', async () => {
+    agent = createDenNativeAgent({ dataDir: workDir, socketPath: sockPath, autoStartDend: false })
+    server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: (req, srv) => agent!.handler(req, srv),
+      websocket: agent.websocket,
+    })
+    const base = `http://127.0.0.1:${server.port}`
+
+    const pairRes = await fetch(`${base}/api/pair`)
+    expect(pairRes.status).toBe(200)
+    const pair = await pairRes.json() as { deepLink: string, qrSvg: string }
+    expect(pair.deepLink.startsWith('den://pair?')).toBe(true)
+    expect(pair.qrSvg).toContain('<svg')
+
+    const prefPost = await fetch(`${base}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fontSize: 14, optionAsMeta: 'both' }),
+    })
+    expect(prefPost.status).toBe(200)
+    const prefGet = await (await fetch(`${base}/api/preferences`)).json() as { preferences: { fontSize: number, optionAsMeta: string } }
+    expect(prefGet.preferences.fontSize).toBe(14)
+    expect(prefGet.preferences.optionAsMeta).toBe('both')
+
+    const snipRes = await fetch(`${base}/api/snippets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ snippets: ['ls -la'] }),
+    })
+    expect((await snipRes.json() as { snippets: string[] }).snippets).toEqual(['ls -la'])
+  })
+
+  it.skipIf(!dendBin || !existsSync(dendBin))('streams live dend runs snapshots over WebSocket and manages sessions', async () => {
+    // Spawn isolated ephemeral dend in its own process group so afterAll kills the entire group
+    const child = spawn(dendBin!, ['--socket', sockPath, '--state', statePath], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, DEN_NO_AUTO_RESTORE: '1' },
+    })
+    dendPid = child.pid ?? null
+
+    const deadline = Date.now() + 4000
+    while (Date.now() < deadline && !existsSync(sockPath)) {
+      await Bun.sleep(40)
+    }
+    expect(existsSync(sockPath)).toBe(true)
+
+    const base = `http://127.0.0.1:${server!.port}`
+    const createRes = await fetch(`${base}/api/terminal/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'alpha', cmd: '/bin/sh -c "printf DEN_LIVE_OK; sleep 2"', cols: 80, rows: 24 }),
+    })
+    expect(createRes.status).toBe(201)
+    const { session } = await createRes.json() as { session: { id: string, name: string } }
+    expect(session.id).toBeTruthy()
+
+    // Connect direct data-plane WebSocket requesting `format: "runs"`
+    const snapshot = await new Promise<Record<string, any>>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${server!.port}/ws/terminal/${encodeURIComponent(session.id)}?format=runs&diff=1`)
+      const timer = setTimeout(() => { ws.close(); reject(new Error('WS runs snapshot timeout')) }, 4000)
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(String(ev.data)) as Record<string, any>
+        if (msg.type === 'snapshot' || msg.type === 'runs') {
+          clearTimeout(timer)
+          ws.close()
+          resolve(msg)
+        }
+      }
+      ws.onerror = (err) => { clearTimeout(timer); reject(err) }
+    })
+
+    expect(Array.isArray(snapshot.lines)).toBe(true)
+    expect(typeof snapshot.cols).toBe('number')
+
+    const killRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}?force=1`, { method: 'DELETE' })
+    expect(killRes.status).toBe(200)
+  })
+})

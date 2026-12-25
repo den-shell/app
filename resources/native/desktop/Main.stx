@@ -1,0 +1,2 @@
+{{-- Thin macOS native Craft AppKit entry shell — mounts the exact same DenWorkspace component used on Web and iOS. --}}
+<DenWorkspace :mode="'desktop'" />

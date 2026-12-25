@@ -1,0 +1,230 @@
+<script client>
+import type { DenThemeColors } from '../den/appearance'
+import type { DenHostStatus, DenSessionInfo, DenSharedActions } from '../den/den-client'
+import type { BonjourHost } from '../den/platform-bridge'
+import type { SplitNode, WorkspaceTab } from '../den/split-tree'
+import { activityColorFor, activityLabelFor, groupSessionsByActivity, shortCwd } from '../den/den-client'
+
+const theme = useReactiveProp<Partial<DenThemeColors>>('theme', {})
+const sessions = useReactiveProp<DenSessionInfo[]>('sessions', [])
+const hosts = useReactiveProp<DenHostStatus[]>('hosts', [])
+const bonjourHosts = useReactiveProp<BonjourHost[]>('bonjourHosts', [])
+const tabs = useReactiveProp<WorkspaceTab[]>('tabs', [])
+const activeTabId = useReactiveProp<string>('activeTabId', '')
+const selectedHostId = useReactiveProp<string>('selectedHostId', 'all')
+const activityMode = useReactiveProp<boolean>('activityMode', false)
+const compact = useReactiveProp<boolean>('compact', false)
+const actions = useReactiveProp<Partial<DenSharedActions>>('actions', {})
+
+const hoveredId = state<string>('')
+
+const visibleSessions = derived(() => {
+  const list = sessions() ?? []
+  const hostFilter = selectedHostId()
+  if (!hostFilter || hostFilter === 'all') return list
+  return list.filter(s => (s.hostId || 'local') === hostFilter)
+})
+
+const activityGroups = derived(() => groupSessionsByActivity(visibleSessions()))
+const hoveredSession = derived<DenSessionInfo | null>(() => {
+  const id = hoveredId()
+  if (!id) return null
+  return (sessions() ?? []).find(s => `${s.hostId}:${s.id}` === id) ?? null
+})
+
+function isActiveSession(session: DenSessionInfo): boolean {
+  const tab = (tabs() ?? []).find(t => t.id === activeTabId())
+  if (!tab) return false
+  const visit = (node: SplitNode | undefined): boolean => {
+    if (!node) return false
+    if (node.kind === 'pane') return node.sessionId === session.id && (node.hostId || 'local') === (session.hostId || 'local')
+    return visit(node.first) || visit(node.second)
+  }
+  return visit(tab.root)
+}
+
+function hostDotColor(h: DenHostStatus): string {
+  return h.connected ? '#10b981' : '#f59e0b'
+}
+
+function hostBadgeText(hostId: string): string {
+  const h = (hosts() ?? []).find(x => x.id === hostId)
+  return h ? h.label : (hostId || 'local')
+}
+
+function openSession(s: DenSessionInfo): void {
+  actions()?.selectSession?.(s)
+}
+</script>
+
+<View
+  class="flex flex-col shrink-0 h-full"
+  :style="{ width: compact() ? '224px' : '264px', backgroundColor: theme()?.sidebarBg || '#1a1512', borderRightWidth: '1px', borderRightColor: theme()?.border || 'rgba(255,255,255,0.08)' }"
+  testID="den-sidebar"
+>
+  <View class="flex flex-col gap-2 pb-2 pt-10 px-3">
+    <View class="flex flex-row items-center justify-between">
+      <View class="flex flex-row gap-2 items-center">
+        <View class="h-2.5 w-2.5 rounded-full" :style="{ backgroundColor: theme()?.accentSolid || '#f25c19' }" />
+        <Text class="font-semibold text-[13px] tracking-tight" :style="{ color: theme()?.text || '#f5efe8' }" :text="'Den'" />
+      </View>
+      <View class="flex flex-row gap-1 items-center">
+        <Pressable
+          class="px-2 py-1 rounded-md"
+          :style="{ backgroundColor: theme()?.accentContainer || 'rgba(242,92,25,0.16)' }"
+          @click="actions()?.newSession?.()"
+          testID="den-new-session"
+        >
+          <Text class="font-medium text-[11px]" :style="{ color: theme()?.accent || '#ff8c4c' }" :text="'+ New'" />
+        </Pressable>
+        <Pressable
+          class="px-2 py-1 rounded-md"
+          :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)' }"
+          @click="actions()?.openPalette?.()"
+          testID="den-open-palette"
+        >
+          <Text class="text-[11px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'⌘K'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <View class="flex flex-row p-0.5 rounded-lg" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)' }">
+      <Pressable
+        class="flex-1 items-center justify-center py-1 rounded-md"
+        :style="{ backgroundColor: !activityMode() ? (theme()?.surfaceBg || 'rgba(255,255,255,0.12)') : 'transparent' }"
+        @click="actions()?.setActivityMode?.(false)"
+        testID="den-mode-sessions"
+      >
+        <Text class="font-medium text-[11px]" :style="{ color: !activityMode() ? (theme()?.text || '#f5efe8') : (theme()?.textSecondary || '#a89f96') }" :text="'Sessions'" />
+      </Pressable>
+      <Pressable
+        class="flex-1 items-center justify-center py-1 rounded-md"
+        :style="{ backgroundColor: activityMode() ? (theme()?.surfaceBg || 'rgba(255,255,255,0.12)') : 'transparent' }"
+        @click="actions()?.setActivityMode?.(true)"
+        testID="den-mode-activity"
+      >
+        <Text class="font-medium text-[11px]" :style="{ color: activityMode() ? (theme()?.text || '#f5efe8') : (theme()?.textSecondary || '#a89f96') }" :text="'Activity ⌘.'" />
+      </Pressable>
+    </View>
+
+    <ScrollView horizontal class="flex flex-row gap-1.5 py-0.5">
+      <Pressable
+        class="px-2 py-0.5 rounded-full"
+        :style="{ backgroundColor: selectedHostId() === 'all' ? (theme()?.accentSolid || '#f25c19') : (theme()?.mutedBg || 'rgba(255,255,255,0.06)') }"
+        @click="actions()?.selectHost?.('all')"
+      >
+        <Text class="font-medium text-[10px]" :style="{ color: selectedHostId() === 'all' ? (theme()?.accentOnSolid || '#ffffff') : (theme()?.textSecondary || '#a89f96') }" :text="'All Hosts'" />
+      </Pressable>
+      <Pressable
+        :for="host in hosts()"
+        :key="host.id"
+        class="flex flex-row gap-1 items-center px-2 py-0.5 rounded-full"
+        :style="{ backgroundColor: selectedHostId() === host.id ? (theme()?.accentSolid || '#f25c19') : (theme()?.mutedBg || 'rgba(255,255,255,0.06)') }"
+        @click="actions()?.selectHost?.(host.id)"
+      >
+        <View class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: hostDotColor(host) }" />
+        <Text class="font-medium text-[10px]" :style="{ color: selectedHostId() === host.id ? (theme()?.accentOnSolid || '#ffffff') : (theme()?.textSecondary || '#a89f96') }" :text="host.label" />
+      </Pressable>
+    </ScrollView>
+  </View>
+
+  <ScrollView class="flex-1 px-2 py-1">
+    <View :if="!activityMode()" class="flex flex-col gap-1">
+      <Pressable
+        :for="session in visibleSessions()"
+        :key="session.hostId + ':' + session.id"
+        class="flex flex-col gap-1 px-2.5 py-2 rounded-lg"
+        :style="{ backgroundColor: isActiveSession(session) ? (theme()?.accentContainer || 'rgba(242,92,25,0.16)') : 'transparent', borderWidth: '1px', borderColor: isActiveSession(session) ? (theme()?.accentBorder || 'rgba(242,92,25,0.3)') : 'transparent' }"
+        @click="openSession(session)"
+        @mouseenter="hoveredId.set(session.hostId + ':' + session.id)"
+        @mouseleave="hoveredId.set('')"
+      >
+        <View class="flex flex-row gap-2 items-center justify-between">
+          <View class="flex flex-1 flex-row gap-2 items-center min-w-0">
+            <View class="shrink-0 h-2 w-2 rounded-full" :style="{ backgroundColor: activityColorFor(session) }" />
+            <Text class="font-medium text-[12px] truncate" :style="{ color: theme()?.text || '#f5efe8' }" :text="session.name || session.id" />
+          </View>
+          <Text :if="session.pinned" class="text-[10px]" :style="{ color: theme()?.accent || '#ff8c4c' }" :text="'★'" />
+        </View>
+        <View class="flex flex-row gap-2 items-center justify-between pl-4">
+          <Text class="text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="shortCwd(session.cwd)" />
+          <Text :if="session.hostId && session.hostId !== 'local'" class="px-1.5 py-0.5 text-[9px] rounded" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)', color: theme()?.textSecondary || '#9c9288' }" :text="hostBadgeText(session.hostId)" />
+        </View>
+        <View :if="typeof session.progress === 'number' && session.progress > 0 && session.progress < 100" class="overflow-hidden ml-4 mt-0.5 h-1 rounded-full" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.08)' }">
+          <View class="h-full rounded-full" :style="{ width: Math.min(100, Math.max(4, session.progress || 0)) + '%', backgroundColor: theme()?.accentSolid || '#f25c19' }" />
+        </View>
+      </Pressable>
+
+      <View :if="visibleSessions().length === 0" class="gap-2 items-center px-3 py-6">
+        <Text class="text-[12px]" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="'No active sessions'" />
+        <Pressable class="px-3 py-1.5 rounded-lg" :style="{ backgroundColor: theme()?.accentSolid || '#f25c19' }" @click="actions()?.newSession?.()">
+          <Text class="font-medium text-[11px] text-white" :text="'Start Den Shell'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <View :if="activityMode()" class="flex flex-col gap-3">
+      <View :for="group in activityGroups()" :key="group.key" class="flex flex-col gap-1">
+        <View class="flex flex-row items-center justify-between px-2">
+          <View class="flex flex-row gap-1.5 items-center">
+            <View class="h-2 w-2 rounded-full" :style="{ backgroundColor: group.accent }" />
+            <Text class="font-semibold text-[10px] tracking-wider uppercase" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="group.label" />
+          </View>
+          <Text class="text-[10px]" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="String(group.sessions.length)" />
+        </View>
+        <Pressable
+          :for="session in group.sessions"
+          :key="'act-' + session.hostId + ':' + session.id"
+          class="flex flex-col gap-1 px-2.5 py-2 rounded-lg"
+          :style="{ backgroundColor: isActiveSession(session) ? (theme()?.accentContainer || 'rgba(242,92,25,0.16)') : (theme()?.mutedBg || 'rgba(255,255,255,0.03)') }"
+          @click="openSession(session)"
+        >
+          <View class="flex flex-row items-center justify-between">
+            <Text class="font-medium text-[12px] truncate" :style="{ color: theme()?.text || '#f5efe8' }" :text="session.name || session.id" />
+            <Text class="text-[10px]" :style="{ color: group.accent }" :text="activityLabelFor(session)" />
+          </View>
+          <Text class="text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="session.preview || shortCwd(session.cwd)" />
+        </Pressable>
+      </View>
+    </View>
+
+    <View :if="(bonjourHosts() ?? []).length > 0" class="flex flex-col gap-1 mt-4 pt-3" :style="{ borderTopWidth: '1px', borderTopColor: theme()?.border || 'rgba(255,255,255,0.08)' }">
+      <Text class="px-2 font-semibold text-[10px] tracking-wider uppercase" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="'Nearby on LAN'" />
+      <Pressable
+        :for="bh in bonjourHosts()"
+        :key="bh.name + ':' + bh.host"
+        class="flex flex-row items-center justify-between px-2.5 py-1.5 rounded-lg"
+        :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.04)' }"
+        @click="actions()?.connectBonjour?.(bh)"
+      >
+        <Text class="text-[11px] truncate" :style="{ color: theme()?.text || '#f5efe8' }" :text="bh.name" />
+        <Text class="text-[10px]" :style="{ color: theme()?.accent || '#ff8c4c' }" :text="'Connect'" />
+      </Pressable>
+    </View>
+  </ScrollView>
+
+  <View
+    :if="hoveredSession()"
+    class="flex flex-col gap-1 mb-2 mx-2 p-2.5 rounded-lg"
+    :style="{ backgroundColor: theme()?.surfaceBg || '#241d19', borderWidth: '1px', borderColor: theme()?.border || 'rgba(255,255,255,0.1)' }"
+  >
+    <View class="flex flex-row items-center justify-between">
+      <Text class="font-semibold text-[11px] truncate" :style="{ color: theme()?.text || '#f5efe8' }" :text="hoveredSession()?.name || ''" />
+      <Text class="text-[10px]" :style="{ color: hoveredSession() ? activityColorFor(hoveredSession()!) : '#71717a' }" :text="hoveredSession() ? activityLabelFor(hoveredSession()!) : ''" />
+    </View>
+    <Text class="text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="shortCwd(hoveredSession()?.cwd)" />
+    <Text :if="hoveredSession()?.preview" class="font-mono text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="hoveredSession()?.preview || ''" />
+  </View>
+
+  <View class="flex flex-row gap-1 items-center justify-between px-2.5 py-2" :style="{ borderTopWidth: '1px', borderTopColor: theme()?.border || 'rgba(255,255,255,0.08)' }">
+    <Pressable class="px-2 py-1 rounded-md" @click="actions()?.openHosts?.()" testID="den-sidebar-hosts">
+      <Text class="text-[11px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'+ Host'" />
+    </Pressable>
+    <Pressable class="px-2 py-1 rounded-md" @click="actions()?.openPair?.()" testID="den-sidebar-pair">
+      <Text class="text-[11px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'Pair'" />
+    </Pressable>
+    <Pressable class="px-2 py-1 rounded-md" @click="actions()?.openSettings?.()" testID="den-sidebar-settings">
+      <Text class="text-[11px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'Settings ⌘,'" />
+    </Pressable>
+  </View>
+</View>

@@ -1,0 +1,157 @@
+<script client>
+import type { DenTerminalPalette, DenThemeColors } from '../den/appearance'
+import type { DenPreferences, DenSessionInfo, DenSharedActions } from '../den/den-client'
+import type { PaneLeaf } from '../den/split-tree'
+import { activityColorFor, shortCwd, terminalWsEndpoint } from '../den/den-client'
+
+const pane = useReactiveProp<PaneLeaf | null>('pane', null)
+const session = useReactiveProp<DenSessionInfo | null>('session', null)
+const active = useReactiveProp<boolean>('active', false)
+const zoomed = useReactiveProp<boolean>('zoomed', false)
+const wsToken = useReactiveProp<string>('wsToken', '')
+const theme = useReactiveProp<Partial<DenThemeColors>>('theme', {})
+const terminalPalette = useReactiveProp<DenTerminalPalette | null>('terminalPalette', null)
+const prefs = useReactiveProp<Partial<DenPreferences>>('prefs', {
+  fontSize: 13,
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  optionAsMeta: 'left',
+  cursorStyle: 'block',
+})
+const findOpen = useReactiveProp<boolean>('findOpen', false)
+const actions = useReactiveProp<Partial<DenSharedActions>>('actions', {})
+
+const searchText = state<string>('')
+const matchCount = state<number>(0)
+const pendingPaste = state<string>('')
+
+const endpoint = derived(() => {
+  const p = pane()
+  if (!p?.sessionId) return ''
+  return terminalWsEndpoint(p.hostId || 'local', p.sessionId, wsToken())
+})
+
+const paletteJson = derived(() => {
+  const pal = terminalPalette()
+  return pal ? JSON.stringify(pal) : ''
+})
+
+function extractInputValue(ev: unknown): string {
+  const obj = ev as { target?: { value?: string }, value?: string } | null
+  return String(obj?.target?.value ?? obj?.value ?? '')
+}
+
+async function runSearch(value: string): Promise<void> {
+  searchText.set(value)
+  const p = pane()
+  if (!p?.sessionId || !value.trim()) {
+    matchCount.set(0)
+    return
+  }
+  const count = await actions()?.searchPane?.(p.hostId || 'local', p.sessionId, value)
+  if (typeof count === 'number') matchCount.set(count)
+}
+
+function confirmPaste(): void {
+  const text = pendingPaste()
+  const p = pane()
+  pendingPaste.set('')
+  if (text && p?.sessionId) actions()?.pasteToPane?.(p.hostId || 'local', p.sessionId, text)
+}
+
+function onTerminalEvent(ev: unknown): void {
+  const obj = ev as { detail?: { paths?: string[], text?: string }, paths?: string[], text?: string } | null
+  const detail = obj?.detail ?? obj
+  if (detail?.paths && Array.isArray(detail.paths)) {
+    const p = pane()
+    if (p?.sessionId) void actions()?.dropFilesOnPane?.(p.hostId || 'local', p.sessionId, detail.paths)
+  }
+  else if (typeof detail?.text === 'string' && detail.text.includes('\n')) {
+    pendingPaste.set(detail.text)
+  }
+}
+</script>
+
+<View
+  class="flex overflow-hidden flex-1 flex-col min-h-0 min-w-0 rounded-lg"
+  :style="{ backgroundColor: terminalPalette()?.background || '#171311', borderWidth: '1px', borderColor: active() ? (theme()?.accentBorder || 'rgba(242,92,25,0.45)') : (theme()?.border || 'rgba(255,255,255,0.08)') }"
+  @click="actions()?.focusPane?.(pane()?.paneId)"
+  :testID="'den-pane-' + (pane()?.paneId || 'empty')"
+>
+  <View
+    class="flex flex-row gap-2 items-center justify-between shrink-0 px-3 py-1.5"
+    :style="{ backgroundColor: theme()?.paneBg || 'rgba(255,255,255,0.03)', borderBottomWidth: '1px', borderBottomColor: theme()?.border || 'rgba(255,255,255,0.06)' }"
+  >
+    <View class="flex flex-1 flex-row gap-2 items-center min-w-0">
+      <View class="shrink-0 h-2 w-2 rounded-full" :style="{ backgroundColor: session() ? activityColorFor(session()!) : '#71717a' }" />
+      <Text class="font-medium text-[11px] truncate" :style="{ color: theme()?.text || '#f5efe8' }" :text="session()?.name || pane()?.sessionId || 'Session'" />
+      <Text class="text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="shortCwd(session()?.cwd)" />
+      <Text :if="pane()?.hostId && pane()?.hostId !== 'local'" class="px-1.5 py-0.5 text-[9px] rounded" :style="{ backgroundColor: theme()?.accentContainer || 'rgba(242,92,25,0.16)', color: theme()?.accent || '#ff8c4c' }" :text="pane()?.hostId || ''" />
+    </View>
+
+    <View class="flex flex-row gap-1 items-center shrink-0">
+      <Pressable class="px-1.5 py-0.5 rounded" @click="actions()?.splitPane?.(pane()?.paneId, 'vertical')" testID="pane-split-v">
+        <Text class="text-[10px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'◫'" />
+      </Pressable>
+      <Pressable class="px-1.5 py-0.5 rounded" @click="actions()?.splitPane?.(pane()?.paneId, 'horizontal')" testID="pane-split-h">
+        <Text class="text-[10px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'⬓'" />
+      </Pressable>
+      <Pressable class="px-1.5 py-0.5 rounded" @click="actions()?.toggleZoom?.(pane()?.paneId)" testID="pane-zoom">
+        <Text class="text-[10px]" :style="{ color: zoomed() ? (theme()?.accent || '#ff8c4c') : (theme()?.textSecondary || '#a89f96') }" :text="zoomed() ? '⊡' : '⊞'" />
+      </Pressable>
+      <Pressable class="px-1.5 py-0.5 rounded" @click="actions()?.closePane?.(pane()?.paneId)" testID="pane-close">
+        <Text class="text-[10px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'✕'" />
+      </Pressable>
+    </View>
+  </View>
+
+  <View
+    :if="findOpen() && active()"
+    class="flex flex-row gap-2 items-center shrink-0 px-3 py-1.5"
+    :style="{ backgroundColor: theme()?.surfaceBg || '#241d19', borderBottomWidth: '1px', borderBottomColor: theme()?.border || 'rgba(255,255,255,0.08)' }"
+  >
+    <TextInput
+      class="flex-1 px-2 py-1 text-[12px] rounded"
+      :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)', color: theme()?.text || '#f5efe8' }"
+      placeholder="Find in scrollback…"
+      :value="searchText()"
+      @input="runSearch(extractInputValue($event))"
+      testID="pane-find-input"
+    />
+    <Text class="text-[10px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="searchText() ? (matchCount() + ' matches') : ''" />
+    <Pressable class="px-2 py-0.5 rounded" @click="actions()?.closeFind?.()">
+      <Text class="text-[10px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'Done'" />
+    </Pressable>
+  </View>
+
+  <View
+    :if="pendingPaste()"
+    class="flex flex-row gap-2 items-center justify-between shrink-0 px-3 py-1.5"
+    :style="{ backgroundColor: theme()?.accentContainer || 'rgba(242,92,25,0.18)', borderBottomWidth: '1px', borderBottomColor: theme()?.accentBorder || 'rgba(242,92,25,0.35)' }"
+  >
+    <Text class="flex-1 text-[11px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="'Paste ' + pendingPaste().split('\n').length + ' lines into terminal?'" />
+    <View class="flex flex-row gap-1.5 items-center">
+      <Pressable class="px-2 py-0.5 rounded" :style="{ backgroundColor: theme()?.accentSolid || '#f25c19' }" @click="confirmPaste()">
+        <Text class="font-medium text-[10px] text-white" :text="'Paste'" />
+      </Pressable>
+      <Pressable class="px-2 py-0.5 rounded" @click="pendingPaste.set('')">
+        <Text class="text-[10px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'Cancel'" />
+      </Pressable>
+    </View>
+  </View>
+
+  <Terminal
+    class="flex-1 min-h-0"
+    :endpoint="endpoint()"
+    :sessionId="pane()?.sessionId || ''"
+    :hostId="pane()?.hostId || 'local'"
+    :fontSize="prefs()?.fontSize || 13"
+    :fontFamily="prefs()?.fontFamily || 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'"
+    :optionAsMeta="prefs()?.optionAsMeta || 'left'"
+    :cursorStyle="prefs()?.cursorStyle || 'block'"
+    :searchQuery="findOpen() && active() ? searchText() : ''"
+    :palette="terminalPalette()"
+    :data-palette="paletteJson()"
+    @filedrop="onTerminalEvent($event)"
+    @den:multiline-paste="onTerminalEvent($event)"
+  />
+</View>

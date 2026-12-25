@@ -1,0 +1,721 @@
+<script client>
+import type { DesktopAppearanceMode, DesktopScheme } from '@stacksjs/stx/native/desktop'
+import type {
+  ActivityBucketKey,
+  DenCommandItem,
+  DenHostStatus,
+  DenPairInfo,
+  DenPendingPrompt,
+  DenPreferences,
+  DenSessionInfo,
+  DenSharedActions,
+  DenSshConfigHost,
+} from '../den/den-client'
+import type { InterfacePrefs } from '../den/interface'
+import type { BonjourHost } from '../den/platform-bridge'
+import type { PaneLeaf, SplitOrientation, WorkspaceLayout, WorkspaceTab } from '../den/split-tree'
+import {
+  denThemeColors,
+  resolveTerminalPalette,
+  selectedAppearanceMode,
+  selectedCompactSidebar,
+  selectedTheme,
+} from '../den/appearance'
+import {
+  activeTabFrom,
+  buildDenAppMenus,
+  connectDenEvents,
+  denApi,
+  setResolvedWsOrigin,
+  syncDesktopIndicators,
+} from '../den/den-client'
+import {
+  interfaceCommand,
+  loadInterfacePrefs,
+  saveInterfacePrefs,
+  viewMenuItems,
+} from '../den/interface'
+import {
+  currentColorScheme,
+  fetchWsToken,
+  isNativeDesktop,
+  onColorSchemeChange,
+  onDesktopCommand,
+  onDesktopMessage,
+  openNewWorkspaceWindow,
+  openSettingsWindow,
+  setNativeAppMenus,
+  startBonjourDiscovery,
+} from '../den/platform-bridge'
+import {
+  closeTabPane,
+  collectPanes,
+  createTabForSession,
+  cycleFocusPane,
+  equalizeSplitNode,
+  findPane,
+  parseWorkspaceLayout,
+  splitActivePane,
+  toggleZoomPane,
+} from '../den/split-tree'
+
+const mode = useReactiveProp<'desktop' | 'web' | 'mobile'>('mode', 'desktop')
+
+const systemScheme = state<DesktopScheme>(currentColorScheme())
+const appearanceMode = state<DesktopAppearanceMode>(selectedAppearanceMode())
+const effectiveScheme = derived<DesktopScheme>(() => appearanceMode() === 'system' ? systemScheme() : (appearanceMode() as DesktopScheme))
+const themeId = state<string>(selectedTheme(effectiveScheme()))
+const compactSidebar = state<boolean>(selectedCompactSidebar())
+const uiPrefs = state<InterfacePrefs>(loadInterfacePrefs())
+
+const theme = derived(() => denThemeColors(effectiveScheme(), themeId()))
+const terminalPalette = derived(() => resolveTerminalPalette(effectiveScheme(), themeId()))
+
+const sessions = state<DenSessionInfo[]>([])
+const hosts = state<DenHostStatus[]>([])
+const sshConfig = state<DenSshConfigHost[]>([])
+const bonjourHosts = state<BonjourHost[]>([])
+const snippets = state<string[]>([])
+const prefs = state<DenPreferences>({
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  fontSize: 13,
+  optionAsMeta: 'left',
+  cursorStyle: 'block',
+  confirmMultilinePaste: true,
+  autoStartDend: true,
+  restoreOnLaunch: true,
+  notificationsEnabled: true,
+  activityModeDefault: false,
+})
+
+const layout = state<WorkspaceLayout>({ version: 1, tabs: [], activeTabId: '' })
+const selectedHostId = state<string>('all')
+const activityMode = state<boolean>(false)
+const sidebarOpen = state<boolean>(mode() !== 'mobile')
+const wsToken = state<string>('')
+const connected = state<boolean>(false)
+const statusNotice = state<string>('')
+
+const paletteOpen = state<boolean>(false)
+const hostsModalOpen = state<boolean>(false)
+const pairModalOpen = state<boolean>(false)
+const inlineSettingsOpen = state<boolean>(false)
+const findOpen = state<boolean>(false)
+const pendingPrompt = state<DenPendingPrompt | null>(null)
+const pairInfo = state<DenPairInfo | null>(null)
+
+let prevActivityMap = new Map<string, ActivityBucketKey>()
+let layoutSaveTimer: ReturnType<typeof setTimeout> | null = null
+
+const activeTab = derived<WorkspaceTab | null>(() => {
+  const l = layout()
+  if (!l.tabs.length) return null
+  return activeTabFrom(l)
+})
+
+const activePane = derived<PaneLeaf | null>(() => {
+  const t = activeTab()
+  if (!t) return null
+  return findPane(t.root, t.activePaneId) ?? collectPanes(t.root)[0] ?? null
+})
+
+function flash(msg: string): void {
+  statusNotice.set(msg)
+  setTimeout(() => {
+    if (statusNotice() === msg) statusNotice.set('')
+  }, 2400)
+}
+
+function commitLayout(nextLayout: WorkspaceLayout): void {
+  layout.set(nextLayout)
+  if (layoutSaveTimer) clearTimeout(layoutSaveTimer)
+  layoutSaveTimer = setTimeout(() => {
+    void denApi.saveLayout(nextLayout).catch(() => {})
+  }, 250)
+}
+
+function ensureLayoutHasSession(sessionList: DenSessionInfo[], savedLayout: unknown): void {
+  const parsed = parseWorkspaceLayout(savedLayout)
+  if (parsed && parsed.tabs.length > 0) {
+    const liveKeys = new Set(sessionList.map(s => `${s.hostId || 'local'}:${s.id}`))
+    const valid = parsed.tabs.filter(t => collectPanes(t.root).some(p => liveKeys.has(`${p.hostId || 'local'}:${p.sessionId}`)))
+    if (valid.length > 0) {
+      const activeId = valid.some(t => t.id === parsed.activeTabId) ? parsed.activeTabId : valid[0]!.id
+      layout.set({ version: 1, tabs: valid, activeTabId: activeId })
+      return
+    }
+  }
+  if (sessionList.length > 0) {
+    const tabs = sessionList.map(s => createTabForSession(s.id, s.name || s.id, s.hostId || 'local', s.group || 'default', s.tab_id || undefined))
+    layout.set({ version: 1, tabs, activeTabId: tabs[0]!.id })
+  }
+}
+
+async function refreshAll(bootstrap = false): Promise<void> {
+  try {
+    const [sessRes, hostRes] = await Promise.all([denApi.listSessions(), denApi.listHosts()])
+    let list = sessRes.sessions ?? []
+    hosts.set(hostRes.hosts ?? [])
+    sshConfig.set(hostRes.sshConfig ?? [])
+
+    if (bootstrap && list.length === 0) {
+      try {
+        const created = await denApi.createSession({ hostId: 'local', name: 'den' })
+        if (created?.session) list = [created.session]
+      }
+      catch {}
+    }
+
+    sessions.set(list)
+    prevActivityMap = syncDesktopIndicators(list, prevActivityMap, prefs().notificationsEnabled !== false)
+
+    if (bootstrap) {
+      const [layoutRes, prefRes, snipRes] = await Promise.all([
+        denApi.getLayout().catch(() => ({ layout: null })),
+        denApi.getPreferences().catch(() => ({ preferences: null })),
+        denApi.getSnippets().catch(() => ({ snippets: [] })),
+      ])
+      if (prefRes?.preferences) {
+        prefs.set(prefRes.preferences)
+        activityMode.set(Boolean(prefRes.preferences.activityModeDefault))
+      }
+      if (Array.isArray(snipRes?.snippets)) snippets.set(snipRes.snippets)
+      ensureLayoutHasSession(list, layoutRes?.layout)
+    }
+    else if (layout().tabs.length === 0 && list.length > 0) {
+      ensureLayoutHasSession(list, null)
+    }
+  }
+  catch (err: unknown) {
+    flash(err instanceof Error ? err.message : 'Waiting for dend daemon…')
+  }
+}
+
+async function createNewSessionTab(hostOverride?: string): Promise<void> {
+  const targetHost = hostOverride || (selectedHostId() !== 'all' ? selectedHostId() : 'local')
+  try {
+    const { session } = await denApi.createSession({ hostId: targetHost })
+    const nextSessions = [...sessions(), session]
+    sessions.set(nextSessions)
+    const newTab = createTabForSession(session.id, session.name || session.id, session.hostId || 'local')
+    const cur = layout()
+    commitLayout({ version: 1, tabs: [...cur.tabs, newTab], activeTabId: newTab.id })
+  }
+  catch (err: unknown) {
+    flash(err instanceof Error ? err.message : 'Failed to create session')
+  }
+}
+
+function selectSession(session: DenSessionInfo): void {
+  const cur = layout()
+  const existing = cur.tabs.find(t => collectPanes(t.root).some(p => p.sessionId === session.id && (p.hostId || 'local') === (session.hostId || 'local')))
+  if (existing) {
+    const matchedPane = collectPanes(existing.root).find(p => p.sessionId === session.id && (p.hostId || 'local') === (session.hostId || 'local'))
+    const updatedTabs = cur.tabs.map(t => t.id === existing.id ? { ...t, activePaneId: matchedPane?.paneId || t.activePaneId } : t)
+    commitLayout({ ...cur, tabs: updatedTabs, activeTabId: existing.id })
+  }
+  else {
+    const tab = createTabForSession(session.id, session.name || session.id, session.hostId || 'local')
+    commitLayout({ version: 1, tabs: [...cur.tabs, tab], activeTabId: tab.id })
+  }
+  if (mode() === 'mobile') sidebarOpen.set(false)
+}
+
+async function splitPane(paneId: string | undefined, orientation: SplitOrientation): Promise<void> {
+  const tab = activeTab()
+  if (!tab) return
+  const targetPane = findPane(tab.root, paneId || tab.activePaneId)
+  const hostId = targetPane?.hostId || 'local'
+  try {
+    const { session } = await denApi.createSession({ hostId })
+    sessions.set([...sessions(), session])
+    const focused = { ...tab, activePaneId: paneId || tab.activePaneId }
+    const nextTab = splitActivePane(focused, orientation, session.id, hostId)
+    const cur = layout()
+    commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? nextTab : t) })
+  }
+  catch (err: unknown) {
+    flash(err instanceof Error ? err.message : 'Split failed')
+  }
+}
+
+function closePane(paneId?: string): void {
+  const tab = activeTab()
+  if (!tab) return
+  const idToClose = paneId || tab.activePaneId
+  const nextTab = closeTabPane(tab, idToClose)
+  const cur = layout()
+  if (nextTab) {
+    commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? nextTab : t) })
+  }
+  else {
+    const remaining = cur.tabs.filter(t => t.id !== tab.id)
+    if (remaining.length > 0) {
+      commitLayout({ version: 1, tabs: remaining, activeTabId: remaining[0]!.id })
+    }
+    else {
+      commitLayout({ version: 1, tabs: [], activeTabId: '' })
+    }
+  }
+}
+
+function focusPane(paneId?: string): void {
+  const tab = activeTab()
+  if (!tab || !paneId || tab.activePaneId === paneId) return
+  const cur = layout()
+  commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? { ...t, activePaneId: paneId } : t) })
+}
+
+function toggleZoom(paneId?: string): void {
+  const tab = activeTab()
+  if (!tab) return
+  const nextTab = toggleZoomPane(tab, paneId || tab.activePaneId)
+  const cur = layout()
+  commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? nextTab : t) })
+}
+
+function cyclePane(delta: 1 | -1): void {
+  const tab = activeTab()
+  if (!tab) return
+  const nextTab = cycleFocusPane(tab, delta)
+  const cur = layout()
+  commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? nextTab : t) })
+}
+
+function equalizeSplits(): void {
+  const tab = activeTab()
+  if (!tab) return
+  const nextTab = { ...tab, root: equalizeSplitNode(tab.root) }
+  const cur = layout()
+  commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? nextTab : t) })
+}
+
+async function openPairModal(): Promise<void> {
+  pairModalOpen.set(true)
+  try { pairInfo.set(await denApi.getPairInfo()) } catch {}
+}
+
+function openSettings(pane = 'general'): void {
+  if (isNativeDesktop() && openSettingsWindow(pane)) return
+  inlineSettingsOpen.set(true)
+}
+
+async function handleCommand(id: string): Promise<void> {
+  if (id === 'session:new') return createNewSessionTab()
+  if (id === 'window:new') return void openNewWorkspaceWindow()
+  if (id === 'pane:split-v') return splitPane(undefined, 'vertical')
+  if (id === 'pane:split-h') return splitPane(undefined, 'horizontal')
+  if (id === 'pane:zoom') return toggleZoom()
+  if (id === 'pane:equalize') return equalizeSplits()
+  if (id === 'pane:close') return closePane()
+  if (id === 'pane:next') return cyclePane(1)
+  if (id === 'pane:prev') return cyclePane(-1)
+  if (id === 'pane:find') return void findOpen.set(!findOpen())
+  if (id === 'palette:open') return void paletteOpen.set(!paletteOpen())
+  if (id === 'view:activity') return void activityMode.set(!activityMode())
+  if (id === 'host:add') return void hostsModalOpen.set(true)
+  if (id === 'pair:open') return openPairModal()
+  if (id === 'settings:open') return openSettings('general')
+  if (id === 'workspace:save') {
+    await denApi.saveWorkspace().catch(() => {})
+    flash('Workspace saved to dend')
+    return
+  }
+  if (id === 'workspace:restore') {
+    await denApi.restoreWorkspace().catch(() => {})
+    await refreshAll(false)
+    flash('Workspace restored')
+    return
+  }
+  if (id === 'font:larger') {
+    const next = Math.min(26, (prefs().fontSize || 13) + 1)
+    prefs.set({ ...prefs(), fontSize: next })
+    void denApi.updatePreferences({ fontSize: next }).catch(() => {})
+    return
+  }
+  if (id === 'font:smaller') {
+    const next = Math.max(10, (prefs().fontSize || 13) - 1)
+    prefs.set({ ...prefs(), fontSize: next })
+    void denApi.updatePreferences({ fontSize: next }).catch(() => {})
+    return
+  }
+  if (id === 'font:reset') {
+    prefs.set({ ...prefs(), fontSize: 13 })
+    void denApi.updatePreferences({ fontSize: 13 }).catch(() => {})
+    return
+  }
+
+  const pane = activePane()
+  if (pane) {
+    if (id === 'session:clear') return void denApi.clearSession(pane.hostId, pane.sessionId, false).catch(() => {})
+    if (id === 'session:restart') return void denApi.restartSession(pane.hostId, pane.sessionId).catch(() => {})
+    if (id === 'session:pin') {
+      const curS = sessions().find(s => s.id === pane.sessionId && (s.hostId || 'local') === pane.hostId)
+      await denApi.pinSession(pane.hostId, pane.sessionId, !curS?.pinned).catch(() => {})
+      await refreshAll(false)
+      return
+    }
+  }
+
+  const patch = interfaceCommand(id)
+  if (patch) {
+    const nextUi = { ...uiPrefs(), ...patch }
+    uiPrefs.set(nextUi)
+    saveInterfacePrefs(nextUi)
+  }
+}
+
+const paletteCommands = derived<DenCommandItem[]>(() => {
+  const base: DenCommandItem[] = [
+    { id: 'cmd-new-session', title: 'New Den Session Tab', shortcut: '⌘T', category: 'Session', run: () => handleCommand('session:new') },
+    { id: 'cmd-split-v', title: 'Split Pane Right', shortcut: '⌘D', category: 'Layout', run: () => handleCommand('pane:split-v') },
+    { id: 'cmd-split-h', title: 'Split Pane Down', shortcut: '⇧⌘D', category: 'Layout', run: () => handleCommand('pane:split-h') },
+    { id: 'cmd-zoom', title: 'Toggle Zoom Active Pane', shortcut: '⌘⇧↩', category: 'Layout', run: () => handleCommand('pane:zoom') },
+    { id: 'cmd-equalize', title: 'Equalize Split Panes', category: 'Layout', run: () => handleCommand('pane:equalize') },
+    { id: 'cmd-activity', title: activityMode() ? 'Switch to Sessions View' : 'Switch to Activity Mode', shortcut: '⌘.', category: 'View', run: () => handleCommand('view:activity') },
+    { id: 'cmd-find', title: 'Find in Terminal Scrollback', shortcut: '⌘F', category: 'Session', run: () => handleCommand('pane:find') },
+    { id: 'cmd-clear', title: 'Clear Active Terminal', shortcut: '⇧⌘K', category: 'Session', run: () => handleCommand('session:clear') },
+    { id: 'cmd-restart', title: 'Restart Active Session', category: 'Session', run: () => handleCommand('session:restart') },
+    { id: 'cmd-pin', title: 'Pin / Unpin Active Session', category: 'Session', run: () => handleCommand('session:pin') },
+    { id: 'cmd-host', title: 'Connect Remote Host (SSH / Tailscale / LAN)…', category: 'Host', run: () => handleCommand('host:add') },
+    { id: 'cmd-pair', title: 'Pair Phone or Browser (QR / den://)…', category: 'Host', run: () => handleCommand('pair:open') },
+    { id: 'cmd-save', title: 'Save Workspace Snapshot', shortcut: '⌘S', category: 'Workspace', run: () => handleCommand('workspace:save') },
+    { id: 'cmd-restore', title: 'Restore Workspace Snapshot', shortcut: '⇧⌘R', category: 'Workspace', run: () => handleCommand('workspace:restore') },
+    { id: 'cmd-themes', title: 'Browse 41 Rex Themes…', shortcut: '⌘,', category: 'View', run: () => openSettings('themes') },
+  ]
+  const sessCmds: DenCommandItem[] = sessions().map(s => ({
+    id: `jump-${s.hostId}:${s.id}`,
+    title: `Switch to ${s.name || s.id}`,
+    subtitle: `${s.hostId || 'local'} · ${s.cwd || '~'}`,
+    category: 'Session',
+    run: () => selectSession(s),
+  }))
+  const snipCmds: DenCommandItem[] = snippets().map((cmd, idx) => ({
+    id: `snip-${idx}`,
+    title: cmd,
+    subtitle: 'Send snippet to active pane',
+    category: 'Snippet',
+    run: () => {
+      const p = activePane()
+      if (p) void denApi.sendInput(p.hostId, p.sessionId, `${cmd}\n`).catch(() => {})
+    },
+  }))
+  return [...base, ...sessCmds, ...snipCmds]
+})
+
+const sharedActions: DenSharedActions = {
+  newSession: (hostOverride?: string) => createNewSessionTab(hostOverride),
+  selectSession,
+  selectHost: (id: string) => selectedHostId.set(id),
+  setActivityMode: (v: boolean) => activityMode.set(Boolean(v)),
+  openPalette: () => paletteOpen.set(true),
+  closePalette: () => paletteOpen.set(false),
+  openHosts: () => hostsModalOpen.set(true),
+  closeHosts: () => hostsModalOpen.set(false),
+  openPair: () => openPairModal(),
+  closePair: () => pairModalOpen.set(false),
+  openSettings: () => openSettings('general'),
+  splitPane,
+  closePane,
+  focusPane,
+  toggleZoom,
+  closeFind: () => findOpen.set(false),
+  searchPane: async (hostId: string, sessionId: string, q: string) => {
+    try {
+      const res = await denApi.searchSession(hostId, sessionId, q)
+      return Array.isArray(res?.matches) ? res.matches.length : 0
+    }
+    catch {
+      return 0
+    }
+  },
+  pasteToPane: (hostId: string, sessionId: string, text: string) => {
+    void denApi.sendInput(hostId, sessionId, text, true).catch(() => {})
+  },
+  dropFilesOnPane: async (hostId: string, sessionId: string, paths: string[]) => {
+    try {
+      const res = await denApi.uploadFiles({ hostId, paths })
+      if (res?.shellText) await denApi.sendInput(hostId, sessionId, res.shellText)
+    }
+    catch {}
+  },
+  addHost: async (payload) => {
+    const res = await denApi.upsertHost(payload)
+    if (res?.hosts) hosts.set(res.hosts)
+    await refreshAll(false)
+  },
+  removeHost: async (id: string) => {
+    const res = await denApi.removeHost(id)
+    if (res?.hosts) hosts.set(res.hosts)
+    await refreshAll(false)
+  },
+  connectBonjour: async (bh) => {
+    await denApi.upsertHost({ label: bh.name, kind: 'bonjour', host: bh.host, port: bh.port || 7878 })
+    await refreshAll(false)
+  },
+  replyPrompt: async (reply) => {
+    const prompt = pendingPrompt()
+    pendingPrompt.set(null)
+    if (!prompt) return
+    await denApi.replyUiPrompt({ hostId: prompt.hostId, prompt_id: prompt.prompt_id, ...reply }).catch(() => {})
+  },
+  sendMobileKey: (key: string, mods?: { ctrl?: boolean, alt?: boolean, shift?: boolean, super?: boolean }) => {
+    const p = activePane()
+    if (p) void denApi.sendKey(p.hostId, p.sessionId, key, mods).catch(() => {})
+  },
+  sendMobileText: (text: string) => {
+    const p = activePane()
+    if (p) void denApi.sendInput(p.hostId, p.sessionId, text).catch(() => {})
+  },
+}
+
+let stopEvents = () => {}
+let stopScheme = () => {}
+let stopCmd = () => {}
+let stopMsg = () => {}
+let stopBonjour = () => {}
+let stopWebKeys = () => {}
+
+onMount(async () => {
+  wsToken.set(await fetchWsToken())
+  if (!isNativeDesktop()) {
+    const st = await denApi.status().catch(() => null)
+    if (st?.wsOrigin) setResolvedWsOrigin(st.wsOrigin)
+  }
+  setNativeAppMenus(buildDenAppMenus(viewMenuItems(uiPrefs())))
+  void denApi.setThemeScheme(effectiveScheme()).catch(() => {})
+  await refreshAll(true)
+
+  stopEvents = connectDenEvents({
+    onStatus: (ok) => connected.set(ok),
+    onInit: (sessList, hostList) => {
+      if (Array.isArray(sessList)) {
+        sessions.set(sessList)
+        prevActivityMap = syncDesktopIndicators(sessList, prevActivityMap, prefs().notificationsEnabled !== false)
+      }
+      if (Array.isArray(hostList)) hosts.set(hostList)
+    },
+    onPrompt: (prompt) => pendingPrompt.set(prompt),
+    onEvent: (ev) => {
+      if (ev.type === 'hosts' && Array.isArray(ev.hosts)) {
+        hosts.set(ev.hosts as DenHostStatus[])
+        return
+      }
+      if (ev.type === 'session_created' || ev.type === 'session_closed' || ev.type === 'session_updated' || ev.type === 'activity' || ev.type === 'meta') {
+        void refreshAll(false)
+      }
+    },
+  })
+
+  stopScheme = onColorSchemeChange((s) => {
+    systemScheme.set(s)
+    if (appearanceMode() === 'system') {
+      themeId.set(selectedTheme(s))
+      void denApi.setThemeScheme(s).catch(() => {})
+    }
+  })
+
+  stopCmd = onDesktopCommand((id) => { void handleCommand(id) })
+
+  stopMsg = onDesktopMessage((msg) => {
+    if (msg.type === 'den:theme' && typeof msg.themeId === 'string') {
+      if (msg.scheme === 'light' || msg.scheme === 'dark') appearanceMode.set(msg.scheme)
+      themeId.set(msg.themeId)
+    }
+    else if (msg.type === 'den:appearance' && (msg.mode === 'system' || msg.mode === 'light' || msg.mode === 'dark')) {
+      appearanceMode.set(msg.mode)
+      const eff: DesktopScheme = msg.mode === 'system' ? systemScheme() : msg.mode
+      themeId.set(selectedTheme(eff))
+    }
+    else if (msg.type === 'den:compact' && typeof msg.value === 'boolean') {
+      compactSidebar.set(msg.value)
+    }
+    else if (msg.type === 'den:prefs' && msg.prefs && typeof msg.prefs === 'object') {
+      prefs.set({ ...prefs(), ...(msg.prefs as Partial<DenPreferences>) })
+    }
+  })
+
+  stopBonjour = startBonjourDiscovery((list) => bonjourHosts.set(list))
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) {
+        if (e.key === 'Escape') {
+          if (paletteOpen()) paletteOpen.set(false)
+          else if (findOpen()) findOpen.set(false)
+          else if (hostsModalOpen()) hostsModalOpen.set(false)
+          else if (pairModalOpen()) pairModalOpen.set(false)
+          else if (inlineSettingsOpen()) inlineSettingsOpen.set(false)
+        }
+        return
+      }
+      const k = e.key.toLowerCase()
+      if (k === 'k' && !e.shiftKey) { e.preventDefault(); void handleCommand('palette:open') }
+      else if (k === 'k' && e.shiftKey) { e.preventDefault(); void handleCommand('session:clear') }
+      else if (k === 't') { e.preventDefault(); void handleCommand('session:new') }
+      else if (k === 'd' && !e.shiftKey) { e.preventDefault(); void handleCommand('pane:split-v') }
+      else if (k === 'd' && e.shiftKey) { e.preventDefault(); void handleCommand('pane:split-h') }
+      else if (k === 'enter' && e.shiftKey) { e.preventDefault(); void handleCommand('pane:zoom') }
+      else if (k === '.') { e.preventDefault(); void handleCommand('view:activity') }
+      else if (k === 'f') { e.preventDefault(); void handleCommand('pane:find') }
+      else if (k === ',') { e.preventDefault(); void handleCommand('settings:open') }
+      else if (k === ']') { e.preventDefault(); void handleCommand('pane:next') }
+      else if (k === '[') { e.preventDefault(); void handleCommand('pane:prev') }
+      else if (k === 's') { e.preventDefault(); void handleCommand('workspace:save') }
+      else if (k === 'r' && e.shiftKey) { e.preventDefault(); void handleCommand('workspace:restore') }
+      else if (k >= '1' && k <= '9') {
+        const idx = Number(k) - 1
+        const tab = layout().tabs[idx]
+        if (tab) { e.preventDefault(); commitLayout({ ...layout(), activeTabId: tab.id }) }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    stopWebKeys = () => window.removeEventListener('keydown', onKeyDown)
+  }
+})
+
+onDestroy(() => {
+  if (layoutSaveTimer) clearTimeout(layoutSaveTimer)
+  stopEvents()
+  stopScheme()
+  stopCmd()
+  stopMsg()
+  stopBonjour()
+  stopWebKeys()
+})
+</script>
+
+<View
+  class="flex overflow-hidden relative flex-row h-full min-h-0 w-full"
+  :style="{ backgroundColor: theme().windowBg }"
+  testID="den-workspace"
+>
+  <DenSettingsPanel
+    :if="inlineSettingsOpen()"
+    :initialPane="'general'"
+    :onClose="() => inlineSettingsOpen.set(false)"
+  />
+
+  <View :if="!inlineSettingsOpen()" class="flex flex-1 flex-row min-h-0 min-w-0">
+    <DenSidebar
+      :if="sidebarOpen()"
+      :theme="theme()"
+      :sessions="sessions()"
+      :hosts="hosts()"
+      :bonjourHosts="bonjourHosts()"
+      :tabs="layout().tabs"
+      :activeTabId="layout().activeTabId"
+      :selectedHostId="selectedHostId()"
+      :activityMode="activityMode()"
+      :compact="compactSidebar()"
+      :actions="sharedActions"
+    />
+
+    <View class="flex flex-1 flex-col min-h-0 min-w-0">
+      <View
+        class="flex flex-row gap-2 items-center justify-between shrink-0 px-3 py-1.5"
+        :style="{ backgroundColor: theme().sidebarBg, borderBottomWidth: '1px', borderBottomColor: theme().border }"
+      >
+        <View class="flex flex-1 flex-row gap-1.5 items-center min-w-0">
+          <Pressable
+            class="px-2 py-1 rounded-md"
+            :style="{ backgroundColor: theme().mutedBg }"
+            @click="sidebarOpen.set(!sidebarOpen())"
+            testID="den-toggle-sidebar"
+          >
+            <Text class="text-[11px]" :style="{ color: theme().textSecondary }" :text="sidebarOpen() ? '◧' : '☰'" />
+          </Pressable>
+          <ScrollView horizontal class="flex flex-1 flex-row gap-1 items-center min-w-0">
+            <Pressable
+              :for="tab in layout().tabs"
+              :key="tab.id"
+              class="flex flex-row gap-1.5 items-center px-2.5 py-1 rounded-md"
+              :style="{ backgroundColor: tab.id === layout().activeTabId ? theme().surfaceBg : 'transparent' }"
+              @click="commitLayout({ ...layout(), activeTabId: tab.id })"
+            >
+              <Text class="max-w-[140px] font-medium text-[11px] truncate" :style="{ color: tab.id === layout().activeTabId ? theme().text : theme().textSecondary }" :text="tab.title" />
+            </Pressable>
+          </ScrollView>
+        </View>
+
+        <View class="flex flex-row gap-2 items-center shrink-0">
+          <Text :if="statusNotice()" class="text-[10px]" :style="{ color: theme().accent }" :text="statusNotice()" />
+          <View class="flex flex-row gap-1 items-center px-2 py-0.5 rounded-full" :style="{ backgroundColor: theme().mutedBg }">
+            <View class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: connected() ? '#10b981' : '#f59e0b' }" />
+            <Text class="text-[10px]" :style="{ color: theme().textSecondary }" :text="connected() ? 'dend live' : 'connecting'" />
+          </View>
+        </View>
+      </View>
+
+      <DenSplitStage
+        :if="activeTab()"
+        :tab="activeTab()"
+        :sessions="sessions()"
+        :wsToken="wsToken()"
+        :theme="theme()"
+        :terminalPalette="terminalPalette()"
+        :prefs="prefs()"
+        :findOpen="findOpen()"
+        :actions="sharedActions"
+      />
+
+      <View :if="!activeTab()" class="flex flex-1 flex-col gap-3 items-center justify-center p-8">
+        <Text class="font-semibold text-[20px]" :style="{ color: theme().text }" :text="'Den'" />
+        <Text class="text-[12px]" :style="{ color: theme().textSecondary }" :text="'Persistent sessions across your Mac, LAN, Tailscale, and SSH hosts.'" />
+        <Pressable class="px-4 py-2 rounded-lg" :style="{ backgroundColor: theme().accentSolid }" @click="createNewSessionTab()">
+          <Text class="font-medium text-[12px] text-white" :text="'Open Den Session (⌘T)'" />
+        </Pressable>
+      </View>
+
+      <View
+        :if="mode() === 'mobile'"
+        class="flex flex-row gap-1 items-center justify-around shrink-0 px-2 py-1.5"
+        :style="{ backgroundColor: theme().sidebarBg, borderTopWidth: '1px', borderTopColor: theme().border }"
+        testID="den-mobile-keys"
+      >
+        <Pressable class="px-2.5 py-1 rounded" :style="{ backgroundColor: theme().mutedBg }" @click="sharedActions.sendMobileKey('escape')">
+          <Text class="font-mono text-[11px]" :style="{ color: theme().text }" :text="'Esc'" />
+        </Pressable>
+        <Pressable class="px-2.5 py-1 rounded" :style="{ backgroundColor: theme().mutedBg }" @click="sharedActions.sendMobileKey('tab')">
+          <Text class="font-mono text-[11px]" :style="{ color: theme().text }" :text="'Tab'" />
+        </Pressable>
+        <Pressable class="px-2.5 py-1 rounded" :style="{ backgroundColor: theme().mutedBg }" @click="sharedActions.sendMobileKey('c', { ctrl: true })">
+          <Text class="font-mono text-[11px]" :style="{ color: theme().text }" :text="'^C'" />
+        </Pressable>
+        <Pressable class="px-2.5 py-1 rounded" :style="{ backgroundColor: theme().mutedBg }" @click="sharedActions.sendMobileKey('up')">
+          <Text class="font-mono text-[11px]" :style="{ color: theme().text }" :text="'↑'" />
+        </Pressable>
+        <Pressable class="px-2.5 py-1 rounded" :style="{ backgroundColor: theme().mutedBg }" @click="sharedActions.sendMobileKey('down')">
+          <Text class="font-mono text-[11px]" :style="{ color: theme().text }" :text="'↓'" />
+        </Pressable>
+        <Pressable class="px-2.5 py-1 rounded" :style="{ backgroundColor: theme().mutedBg }" @click="sharedActions.sendMobileText('|')">
+          <Text class="font-mono text-[11px]" :style="{ color: theme().text }" :text="'|'" />
+        </Pressable>
+        <Pressable class="px-2.5 py-1 rounded" :style="{ backgroundColor: theme().mutedBg }" @click="sharedActions.sendMobileText('/')">
+          <Text class="font-mono text-[11px]" :style="{ color: theme().text }" :text="'/'" />
+        </Pressable>
+      </View>
+    </View>
+  </View>
+
+  <DenCommandPalette
+    :open="paletteOpen()"
+    :commands="paletteCommands()"
+    :pendingPrompt="pendingPrompt()"
+    :theme="theme()"
+    :actions="sharedActions"
+  />
+  <DenHostModal
+    :open="hostsModalOpen()"
+    :hosts="hosts()"
+    :sshConfig="sshConfig()"
+    :theme="theme()"
+    :actions="sharedActions"
+  />
+  <DenPairModal
+    :open="pairModalOpen()"
+    :pairInfo="pairInfo()"
+    :theme="theme()"
+    :actions="sharedActions"
+  />
+</View>

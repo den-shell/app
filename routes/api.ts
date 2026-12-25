@@ -1,33 +1,80 @@
-import { response, route } from '@stacksjs/router'
+import { route } from '@stacksjs/router'
+import { denAgent } from '../app/Desktop/NativeAgent'
 
 /**
- * This file is the entry point for your application's API routes.
- * The routes defined here are automatically registered. Last but
- * not least, you may also create any other `routes/*.ts` files.
- *
- * Every route in this file is mounted under `/api`. The prefix comes from
- * the `'api'` key in `app/Routes.ts` and lines up with the path the dev
- * proxy forwards (`/api/*`), so `route.get('/hello', ...)` below answers
- * `GET /api/hello`. Paths at the document root belong in a route file
- * whose registry entry sets `prefix: ''`.
- *
- * Framework routes (auth, dashboard, commerce, CMS, etc.) are loaded
- * automatically from storage/framework/defaults/routes/dashboard.ts.
- * You do NOT need to define them here — only add your own custom routes.
- *
- * @see https://docs.stacksjs.com/routing
+ * Web companion & API routes — delegates to the exact same `NativeAgent`
+ * backend engine used by `Den.app`, so Web and native macOS share 100% of
+ * session, multi-host, SSH tunnel, pairing, and workspace capabilities.
  */
+let webWsOrigin = ''
+let webWsServer: ReturnType<typeof Bun.serve> | null = null
 
-// Your custom routes go here. This one answers `GET /api/hello`:
-route.get('/hello', () => response.text('hello world'))
+function ensureWebWsServer(): string {
+  if (webWsOrigin) return webWsOrigin
+  try {
+    webWsServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: (req, srv) => denAgent.handler(req, srv),
+      websocket: denAgent.websocket,
+    })
+    webWsOrigin = `ws://127.0.0.1:${webWsServer.port}`
+  }
+  catch {}
+  return webWsOrigin
+}
 
-// `/coming-soon` is served as an STX view from
-// `storage/framework/defaults/resources/views/coming-soon.stx`. The
-// view auto-resolves through stx-serve, so no route registration is
-// needed here. To activate the holding page across the whole app:
-//
-//   ./buddy coming-soon [--secret=my-magic-token]
-//
-// Launch the site with `./buddy launch`. Maintenance mode (503 page,
-// distinct cookie + state file) is the separate `./buddy down` /
-// `./buddy up` pair.
+async function proxyToDenAgent(request: Request): Promise<Response> {
+  const url = new URL(request.url)
+  if (url.pathname === '/api/desktop/status' || url.pathname === '/api/terminal/health') {
+    const ws = ensureWebWsServer()
+    const res = await denAgent.handler(request)
+    if (res && ws) {
+      const data = await res.json() as Record<string, unknown>
+      return new Response(JSON.stringify({ ...data, wsOrigin: ws }), {
+        status: res.status,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-store' },
+      })
+    }
+    return res ?? new Response('OK', { status: 200 })
+  }
+  const res = await denAgent.handler(request)
+  return res ?? new Response('OK', { status: 200 })
+}
+
+route.get('/desktop/status', proxyToDenAgent)
+route.get('/terminal/health', proxyToDenAgent)
+route.get('/terminal/sessions', proxyToDenAgent)
+route.post('/terminal/sessions', proxyToDenAgent)
+route.post('/terminal/sessions/prune', proxyToDenAgent)
+route.get('/terminal/sessions/{id}', proxyToDenAgent)
+route.patch('/terminal/sessions/{id}', proxyToDenAgent)
+route.delete('/terminal/sessions/{id}', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/meta', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/duplicate', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/pin', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/restart', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/signal', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/clear', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/resize', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/input', proxyToDenAgent)
+route.post('/terminal/sessions/{id}/key', proxyToDenAgent)
+route.get('/terminal/sessions/{id}/search', proxyToDenAgent)
+route.get('/terminal/sessions/{id}/scrollback', proxyToDenAgent)
+route.get('/terminal/sessions/{id}/export', proxyToDenAgent)
+route.post('/terminal/theme', proxyToDenAgent)
+route.post('/terminal/ui-reply', proxyToDenAgent)
+route.post('/terminal/workspace/save', proxyToDenAgent)
+route.post('/terminal/workspace/restore', proxyToDenAgent)
+route.get('/hosts', proxyToDenAgent)
+route.post('/hosts', proxyToDenAgent)
+route.delete('/hosts/{id}', proxyToDenAgent)
+route.get('/hosts/ssh-config', proxyToDenAgent)
+route.get('/workspace/layout', proxyToDenAgent)
+route.post('/workspace/layout', proxyToDenAgent)
+route.get('/snippets', proxyToDenAgent)
+route.post('/snippets', proxyToDenAgent)
+route.get('/preferences', proxyToDenAgent)
+route.post('/preferences', proxyToDenAgent)
+route.post('/upload', proxyToDenAgent)
+route.get('/pair', proxyToDenAgent)

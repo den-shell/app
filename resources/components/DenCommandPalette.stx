@@ -1,0 +1,159 @@
+<script client>
+import type { DenThemeColors } from '../den/appearance'
+import type { DenCommandItem, DenPendingPrompt, DenSharedActions } from '../den/den-client'
+import { filterCommands, fuzzyScore } from '../den/den-client'
+
+const open = useReactiveProp<boolean>('open', false)
+const commands = useReactiveProp<DenCommandItem[]>('commands', [])
+const pendingPrompt = useReactiveProp<DenPendingPrompt | null>('pendingPrompt', null)
+const theme = useReactiveProp<Partial<DenThemeColors>>('theme', {})
+const actions = useReactiveProp<Partial<DenSharedActions>>('actions', {})
+
+const query = state<string>('')
+const inputDraft = state<string>('')
+
+const visible = derived<boolean>(() => Boolean(open()) || Boolean(pendingPrompt()))
+const filteredCommands = derived<DenCommandItem[]>(() => filterCommands(commands() ?? [], query()).slice(0, 14))
+const filteredPickItems = derived(() => {
+  const prompt = pendingPrompt()
+  if (!prompt || prompt.kind !== 'pick') return []
+  const items = prompt.items ?? []
+  const q = query().trim()
+  if (!q) return items
+  return items
+    .map(item => ({ item, score: Math.max(fuzzyScore(item.label, q), fuzzyScore(item.detail ?? '', q) - 10) }))
+    .filter(x => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map(x => x.item)
+})
+
+function extractValue(ev: unknown): string {
+  const obj = ev as { target?: { value?: string }, value?: string } | null
+  return String(obj?.target?.value ?? obj?.value ?? '')
+}
+
+function closeAll(): void {
+  query.set('')
+  inputDraft.set('')
+  if (pendingPrompt()) {
+    void actions()?.replyPrompt?.({ cancelled: true })
+  }
+  else {
+    actions()?.closePalette?.()
+  }
+}
+
+function executeCommand(cmd: DenCommandItem): void {
+  query.set('')
+  actions()?.closePalette?.()
+  void cmd?.run?.()
+}
+
+function submitInputPrompt(): void {
+  const prompt = pendingPrompt()
+  if (!prompt) return
+  const val = inputDraft() || prompt.default_value || ''
+  inputDraft.set('')
+  void actions()?.replyPrompt?.({ value: val })
+}
+
+function choosePickItem(item: { id: string, label: string }): void {
+  query.set('')
+  void actions()?.replyPrompt?.({ item_id: item.id, value: item.label })
+}
+</script>
+
+<View
+  :if="visible()"
+  class="flex absolute inset-0 z-50 items-start justify-center pt-20 px-4"
+  :style="{ backgroundColor: 'rgba(0,0,0,0.48)' }"
+  testID="den-command-palette"
+>
+  <View
+    class="flex overflow-hidden flex-col max-w-[540px] w-full rounded-xl"
+    :style="{ backgroundColor: theme()?.surfaceBg || '#201a17', borderWidth: '1px', borderColor: theme()?.border || 'rgba(255,255,255,0.12)' }"
+  >
+    <View :if="pendingPrompt()?.kind === 'input'" class="flex flex-col gap-3 p-4">
+      <View class="flex flex-row items-center justify-between">
+        <Text class="font-semibold text-[13px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="pendingPrompt()?.title || 'Den Input'" />
+        <Text class="text-[10px]" :style="{ color: theme()?.accent || '#ff8c4c' }" :text="'den session ui-input'" />
+      </View>
+      <TextInput
+        class="px-3 py-2 w-full text-[13px] rounded-lg"
+        :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)', color: theme()?.text || '#f5efe8' }"
+        :placeholder="pendingPrompt()?.placeholder || 'Enter value…'"
+        :value="inputDraft()"
+        @input="inputDraft.set(extractValue($event))"
+        testID="den-ui-input-field"
+      />
+      <View class="flex flex-row gap-2 justify-end">
+        <Pressable class="px-3 py-1.5 rounded-lg" @click="closeAll()">
+          <Text class="text-[12px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'Cancel'" />
+        </Pressable>
+        <Pressable class="px-3 py-1.5 rounded-lg" :style="{ backgroundColor: theme()?.accentSolid || '#f25c19' }" @click="submitInputPrompt()">
+          <Text class="font-medium text-[12px] text-white" :text="'Submit'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <View :if="pendingPrompt()?.kind === 'pick'" class="flex flex-col">
+      <View class="flex flex-row gap-2 items-center px-4 py-3" :style="{ borderBottomWidth: '1px', borderBottomColor: theme()?.border || 'rgba(255,255,255,0.08)' }">
+        <TextInput
+          class="flex-1 text-[13px]"
+          :style="{ color: theme()?.text || '#f5efe8' }"
+          :placeholder="pendingPrompt()?.title || 'Select an option…'"
+          :value="query()"
+          @input="query.set(extractValue($event))"
+          testID="den-ui-pick-filter"
+        />
+        <Pressable class="px-2 py-1 rounded" @click="closeAll()">
+          <Text class="text-[11px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'Esc'" />
+        </Pressable>
+      </View>
+      <ScrollView class="p-2 max-h-[320px]">
+        <Pressable
+          :for="item in filteredPickItems()"
+          :key="item.id"
+          class="flex flex-row items-center justify-between px-3 py-2 rounded-lg"
+          @click="choosePickItem(item)"
+        >
+          <Text class="font-medium text-[12px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="item.label" />
+          <Text :if="item.detail" class="text-[11px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="item.detail || ''" />
+        </Pressable>
+      </ScrollView>
+    </View>
+
+    <View :if="!pendingPrompt()" class="flex flex-col">
+      <View class="flex flex-row gap-2 items-center px-4 py-3" :style="{ borderBottomWidth: '1px', borderBottomColor: theme()?.border || 'rgba(255,255,255,0.08)' }">
+        <TextInput
+          class="flex-1 text-[13px]"
+          :style="{ color: theme()?.text || '#f5efe8' }"
+          placeholder="Type a command, session, host, or snippet…"
+          :value="query()"
+          @input="query.set(extractValue($event))"
+          testID="den-palette-input"
+        />
+        <Pressable class="px-2 py-1 rounded" @click="closeAll()">
+          <Text class="text-[11px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'Esc'" />
+        </Pressable>
+      </View>
+      <ScrollView class="p-2 max-h-[360px]">
+        <Pressable
+          :for="cmd in filteredCommands()"
+          :key="cmd.id"
+          class="flex flex-row items-center justify-between px-3 py-2 rounded-lg"
+          @click="executeCommand(cmd)"
+        >
+          <View class="flex flex-1 flex-col gap-0.5 min-w-0">
+            <Text class="font-medium text-[12px] truncate" :style="{ color: theme()?.text || '#f5efe8' }" :text="cmd.title" />
+            <Text :if="cmd.subtitle" class="text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="cmd.subtitle || ''" />
+          </View>
+          <View class="flex flex-row gap-2 items-center shrink-0">
+            <Text class="text-[10px]" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="cmd.category" />
+            <Text :if="cmd.shortcut" class="px-1.5 py-0.5 font-mono text-[10px] rounded" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.08)', color: theme()?.text || '#f5efe8' }" :text="cmd.shortcut || ''" />
+          </View>
+        </Pressable>
+      </ScrollView>
+    </View>
+  </View>
+</View>

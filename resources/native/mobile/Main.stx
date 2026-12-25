@@ -1,0 +1,2 @@
+{{-- Thin iOS/Android native Craft entry shell — mounts the exact same DenWorkspace component with touch accessory keys. --}}
+<DenWorkspace :mode="'mobile'" />

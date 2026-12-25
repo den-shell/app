@@ -12,7 +12,7 @@ export default {
   name: env.APP_NAME ?? 'Den',
   // Shown on the starter page, the coming-soon page, and any page that sets
   // no description of its own.
-  description: '',
+  description: 'Native macOS, iOS, and Web companion for the Den shell.',
   env: env.APP_ENV ?? 'local',
   url: env.APP_URL ?? 'den.localhost',
   redirectUrls: [],

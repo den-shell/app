@@ -1,0 +1,2 @@
+{{-- Thin macOS native Craft AppKit Settings window — mounts the exact same DenSettingsPanel used on Web. --}}
+<DenSettingsPanel :initialPane="'general'" />

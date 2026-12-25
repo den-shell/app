@@ -1,0 +1,10 @@
+@extends('default')
+@section('content')
+<script server>
+const pageTitle = 'Settings'
+const pageDescription = 'Configure Den terminal preferences, 41 Rex themes, and remote hosts.'
+</script>
+<div class="flex overflow-hidden flex-col h-full w-full">
+  <DenSettingsPanel :initialPane="'general'" />
+</div>
+@endsection

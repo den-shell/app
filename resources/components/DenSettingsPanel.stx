@@ -1,0 +1,380 @@
+<script client>
+import type { DesktopAppearanceMode, DesktopScheme, RexDesktopPalette } from '@stacksjs/stx/native/desktop'
+import type { DenHostStatus, DenPairInfo, DenPreferences } from '../den/den-client'
+import type { InterfacePrefs } from '../den/interface'
+import { DESKTOP_PALETTES } from '@stacksjs/stx/native/desktop'
+import {
+  denThemeColors,
+  resolveTerminalPalette,
+  selectedAppearanceMode,
+  selectedCompactSidebar,
+  selectedTheme,
+  selectAppearanceMode,
+  selectCompactSidebar,
+  selectTheme,
+} from '../den/appearance'
+import { denApi } from '../den/den-client'
+import {
+  LAYOUT_OPTIONS,
+  loadInterfacePrefs,
+  PANE_OPTIONS,
+  saveInterfacePrefs,
+  STYLE_OPTIONS,
+} from '../den/interface'
+import {
+  currentColorScheme,
+  notifyOtherWindows,
+  onColorSchemeChange,
+  onDesktopMessage,
+  setNativeAppearance,
+} from '../den/platform-bridge'
+
+const initialPane = useReactiveProp<string>('initialPane', 'general')
+const onClose = useReactiveProp<(() => void) | null>('onClose', null)
+
+const activePane = state<string>(initialPane() || 'general')
+const systemScheme = state<DesktopScheme>(currentColorScheme())
+const appearanceMode = state<DesktopAppearanceMode>(selectedAppearanceMode())
+const effectiveScheme = derived<DesktopScheme>(() => appearanceMode() === 'system' ? systemScheme() : (appearanceMode() as DesktopScheme))
+const themeId = state<string>(selectedTheme(effectiveScheme()))
+const compactSidebar = state<boolean>(selectedCompactSidebar())
+const uiPrefs = state<InterfacePrefs>(loadInterfacePrefs())
+const theme = derived(() => denThemeColors(effectiveScheme(), themeId()))
+const prefs = state<DenPreferences>({
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  fontSize: 13,
+  optionAsMeta: 'left',
+  cursorStyle: 'block',
+  confirmMultilinePaste: true,
+  autoStartDend: true,
+  restoreOnLaunch: true,
+  notificationsEnabled: true,
+  activityModeDefault: false,
+})
+const hosts = state<DenHostStatus[]>([])
+const pairInfo = state<DenPairInfo | null>(null)
+const paletteFilter = state<'all' | 'light' | 'dark'>('all')
+
+const settingsTabs: Array<{ id: string, label: string }> = [
+  { id: 'general', label: 'General' },
+  { id: 'themes', label: 'Themes (41)' },
+  { id: 'interface', label: 'Interface' },
+  { id: 'hosts', label: 'Hosts & Pairing' },
+]
+const cursorOptions: Array<'block' | 'bar' | 'underline'> = ['block', 'bar', 'underline']
+const optionMetaModes: Array<'left' | 'both' | 'none'> = ['left', 'both', 'none']
+const appearanceModes: DesktopAppearanceMode[] = ['system', 'light', 'dark']
+const paletteFilters: Array<{ id: 'all' | 'dark' | 'light', label: string }> = [
+  { id: 'all', label: 'All (41)' },
+  { id: 'dark', label: 'Dark' },
+  { id: 'light', label: 'Light' },
+]
+
+const visiblePalettes = derived<readonly RexDesktopPalette[]>(() => {
+  const f = paletteFilter()
+  if (f === 'light') return DESKTOP_PALETTES.filter(p => p.appearance === 'light')
+  if (f === 'dark') return DESKTOP_PALETTES.filter(p => p.appearance === 'dark')
+  return DESKTOP_PALETTES
+})
+
+async function updatePref(patch: Partial<DenPreferences>): Promise<void> {
+  const next: DenPreferences = { ...prefs(), ...patch }
+  prefs.set(next)
+  notifyOtherWindows({ type: 'den:prefs', prefs: next })
+  try { await denApi.updatePreferences(patch) } catch {}
+}
+
+function chooseAppearance(mode: DesktopAppearanceMode): void {
+  appearanceMode.set(mode)
+  selectAppearanceMode(mode)
+  void setNativeAppearance(mode)
+  const eff: DesktopScheme = mode === 'system' ? systemScheme() : mode
+  themeId.set(selectedTheme(eff))
+  void denApi.setThemeScheme(eff).catch(() => {})
+  notifyOtherWindows({ type: 'den:appearance', mode })
+}
+
+function choosePalette(p: RexDesktopPalette): void {
+  selectTheme(p.appearance, p.id)
+  if (appearanceMode() !== p.appearance) {
+    appearanceMode.set(p.appearance)
+    selectAppearanceMode(p.appearance)
+    void setNativeAppearance(p.appearance)
+  }
+  themeId.set(p.id)
+  void denApi.setThemeScheme(p.appearance).catch(() => {})
+  notifyOtherWindows({ type: 'den:theme', scheme: p.appearance, themeId: p.id })
+}
+
+function updateInterface(patch: Partial<InterfacePrefs>): void {
+  const next: InterfacePrefs = { ...uiPrefs(), ...patch }
+  uiPrefs.set(next)
+  saveInterfacePrefs(next)
+}
+
+function toggleCompact(): void {
+  const next = !compactSidebar()
+  compactSidebar.set(next)
+  selectCompactSidebar(next)
+  notifyOtherWindows({ type: 'den:compact', value: next })
+}
+
+let stopScheme = () => {}
+let stopMsg = () => {}
+
+onMount(async () => {
+  stopScheme = onColorSchemeChange((s) => {
+    systemScheme.set(s)
+    if (appearanceMode() === 'system') themeId.set(selectedTheme(s))
+  })
+  stopMsg = onDesktopMessage((msg) => {
+    if (msg.type === 'den:settings-pane' && typeof msg.pane === 'string') activePane.set(msg.pane)
+  })
+  try {
+    const [prefRes, hostRes, pairRes] = await Promise.all([
+      denApi.getPreferences(),
+      denApi.listHosts(),
+      denApi.getPairInfo(),
+    ])
+    if (prefRes?.preferences) prefs.set(prefRes.preferences)
+    if (hostRes?.hosts) hosts.set(hostRes.hosts)
+    if (pairRes) pairInfo.set(pairRes)
+  }
+  catch {}
+})
+
+onDestroy(() => {
+  stopScheme()
+  stopMsg()
+})
+</script>
+
+<View
+  class="flex flex-1 flex-row h-full min-h-0 w-full"
+  :style="{ backgroundColor: theme().windowBg }"
+  testID="den-settings-panel"
+>
+  <View
+    class="flex flex-col gap-1 shrink-0 pb-4 pt-10 px-3 w-[210px]"
+    :style="{ backgroundColor: theme().sidebarBg, borderRightWidth: '1px', borderRightColor: theme().border }"
+  >
+    <Text class="pb-2 px-2 font-semibold text-[14px]" :style="{ color: theme().text }" :text="'Den Settings'" />
+    <Pressable
+      :for="tab in settingsTabs"
+      :key="tab.id"
+      class="px-3 py-2 rounded-lg"
+      :style="{ backgroundColor: activePane() === tab.id ? theme().accentContainer : 'transparent' }"
+      @click="activePane.set(tab.id)"
+      :testID="'settings-tab-' + tab.id"
+    >
+      <Text class="font-medium text-[12px]" :style="{ color: activePane() === tab.id ? theme().accent : theme().text }" :text="tab.label" />
+    </Pressable>
+
+    <View class="flex-1" />
+    <Pressable :if="onClose()" class="px-3 py-2 rounded-lg" @click="onClose()?.()">
+      <Text class="text-[12px]" :style="{ color: theme().textSecondary }" :text="'← Back to Workspace'" />
+    </Pressable>
+  </View>
+
+  <ScrollView class="flex-1 p-6">
+    <View :if="activePane() === 'general'" class="flex flex-col gap-5 max-w-[600px]">
+      <Text class="font-semibold text-[18px]" :style="{ color: theme().text }" :text="'Terminal & Daemon'" />
+
+      <View class="flex flex-col gap-3 p-4 rounded-xl" :style="{ backgroundColor: theme().surfaceBg, borderWidth: '1px', borderColor: theme().border }">
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Font Size'" />
+          <View class="flex flex-row gap-2 items-center">
+            <Pressable class="px-2.5 py-1 rounded-md" :style="{ backgroundColor: theme().mutedBg }" @click="updatePref({ fontSize: Math.max(10, (prefs().fontSize || 13) - 1) })">
+              <Text class="text-[12px]" :style="{ color: theme().text }" :text="'−'" />
+            </Pressable>
+            <Text class="font-mono text-[12px]" :style="{ color: theme().text }" :text="(prefs().fontSize || 13) + ' pt'" />
+            <Pressable class="px-2.5 py-1 rounded-md" :style="{ backgroundColor: theme().mutedBg }" @click="updatePref({ fontSize: Math.min(26, (prefs().fontSize || 13) + 1) })">
+              <Text class="text-[12px]" :style="{ color: theme().text }" :text="'+'" />
+            </Pressable>
+          </View>
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Cursor Style'" />
+          <View class="flex flex-row gap-1">
+            <Pressable
+              :for="cs in cursorOptions"
+              :key="cs"
+              class="px-2.5 py-1 rounded-md"
+              :style="{ backgroundColor: prefs().cursorStyle === cs ? theme().accentSolid : theme().mutedBg }"
+              @click="updatePref({ cursorStyle: cs })"
+            >
+              <Text class="text-[11px]" :style="{ color: prefs().cursorStyle === cs ? theme().accentOnSolid : theme().text }" :text="cs" />
+            </Pressable>
+          </View>
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Option as Meta'" />
+          <View class="flex flex-row gap-1">
+            <Pressable
+              :for="om in optionMetaModes"
+              :key="om"
+              class="px-2.5 py-1 rounded-md"
+              :style="{ backgroundColor: prefs().optionAsMeta === om ? theme().accentSolid : theme().mutedBg }"
+              @click="updatePref({ optionAsMeta: om })"
+            >
+              <Text class="text-[11px]" :style="{ color: prefs().optionAsMeta === om ? theme().accentOnSolid : theme().text }" :text="om" />
+            </Pressable>
+          </View>
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Confirm Multiline Paste'" />
+          <Switch :checked="prefs().confirmMultilinePaste" @change="updatePref({ confirmMultilinePaste: !prefs().confirmMultilinePaste })" />
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Auto-Start Detached dend Daemon'" />
+          <Switch :checked="prefs().autoStartDend" @change="updatePref({ autoStartDend: !prefs().autoStartDend })" />
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Restore Workspace on Launch'" />
+          <Switch :checked="prefs().restoreOnLaunch" @change="updatePref({ restoreOnLaunch: !prefs().restoreOnLaunch })" />
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Activity Notifications & Dock Badge'" />
+          <Switch :checked="prefs().notificationsEnabled" @change="updatePref({ notificationsEnabled: !prefs().notificationsEnabled })" />
+        </View>
+      </View>
+    </View>
+
+    <View :if="activePane() === 'themes'" class="flex flex-col gap-4">
+      <View class="flex flex-row items-center justify-between">
+        <View class="flex flex-col gap-0.5">
+          <Text class="font-semibold text-[18px]" :style="{ color: theme().text }" :text="'Themes & Terminal Palettes'" />
+          <Text class="text-[11px]" :style="{ color: theme().textSecondary }" :text="'All 41 Rex design-token palettes with live ANSI-16 terminal remapping.'" />
+        </View>
+        <View class="flex flex-row gap-1">
+          <Pressable
+            :for="m in appearanceModes"
+            :key="m"
+            class="px-2.5 py-1 rounded-md"
+            :style="{ backgroundColor: appearanceMode() === m ? theme().accentSolid : theme().mutedBg }"
+            @click="chooseAppearance(m)"
+          >
+            <Text class="text-[11px]" :style="{ color: appearanceMode() === m ? theme().accentOnSolid : theme().text }" :text="m" />
+          </Pressable>
+        </View>
+      </View>
+
+      <View class="flex flex-row gap-1.5">
+        <Pressable
+          :for="f in paletteFilters"
+          :key="f.id"
+          class="px-3 py-1 rounded-full"
+          :style="{ backgroundColor: paletteFilter() === f.id ? theme().accentContainer : theme().mutedBg }"
+          @click="paletteFilter.set(f.id)"
+        >
+          <Text class="text-[11px]" :style="{ color: paletteFilter() === f.id ? theme().accent : theme().textSecondary }" :text="f.label" />
+        </Pressable>
+      </View>
+
+      <View class="flex flex-row flex-wrap gap-2.5">
+        <Pressable
+          :for="p in visiblePalettes()"
+          :key="p.id"
+          class="flex flex-col gap-2 p-3 w-[172px] rounded-xl"
+          :style="{ backgroundColor: p.backgroundHex, borderWidth: '2px', borderColor: themeId() === p.id ? theme().accentSolid : 'rgba(128,128,128,0.22)' }"
+          @click="choosePalette(p)"
+          :testID="'palette-card-' + p.id"
+        >
+          <View class="flex flex-row items-center justify-between">
+            <Text class="font-semibold text-[11px] truncate" :style="{ color: p.foregroundHex }" :text="p.name" />
+            <Text class="text-[9px] uppercase" :style="{ color: p.cursorHex }" :text="p.appearance" />
+          </View>
+          <View class="flex flex-row gap-1">
+            <View
+              :for="swatch in resolveTerminalPalette(p.appearance, p.id).ansi.slice(0, 8)"
+              :key="p.id + '-' + swatch"
+              class="h-3.5 w-3.5 rounded-sm"
+              :style="{ backgroundColor: swatch }"
+            />
+          </View>
+        </Pressable>
+      </View>
+    </View>
+
+    <View :if="activePane() === 'interface'" class="flex flex-col gap-5 max-w-[600px]">
+      <Text class="font-semibold text-[18px]" :style="{ color: theme().text }" :text="'Window & Sidebar'" />
+
+      <View class="flex flex-col gap-3 p-4 rounded-xl" :style="{ backgroundColor: theme().surfaceBg, borderWidth: '1px', borderColor: theme().border }">
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Compact Sidebar'" />
+          <Switch :checked="compactSidebar()" @change="toggleCompact()" />
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Toolbar Layout'" />
+          <View class="flex flex-row gap-1">
+            <Pressable
+              :for="opt in LAYOUT_OPTIONS"
+              :key="opt.value"
+              class="px-2 py-1 rounded-md"
+              :style="{ backgroundColor: uiPrefs().layout === opt.value ? theme().accentSolid : theme().mutedBg }"
+              @click="updateInterface({ layout: opt.value })"
+            >
+              <Text class="text-[11px]" :style="{ color: uiPrefs().layout === opt.value ? theme().accentOnSolid : theme().text }" :text="opt.label" />
+            </Pressable>
+          </View>
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Chrome Style'" />
+          <View class="flex flex-row gap-1">
+            <Pressable
+              :for="opt in STYLE_OPTIONS"
+              :key="opt.value"
+              class="px-2 py-1 rounded-md"
+              :style="{ backgroundColor: uiPrefs().style === opt.value ? theme().accentSolid : theme().mutedBg }"
+              @click="updateInterface({ style: opt.value })"
+            >
+              <Text class="text-[11px]" :style="{ color: uiPrefs().style === opt.value ? theme().accentOnSolid : theme().text }" :text="opt.label" />
+            </Pressable>
+          </View>
+        </View>
+
+        <View class="flex flex-row items-center justify-between">
+          <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="'Pane Material'" />
+          <View class="flex flex-row gap-1">
+            <Pressable
+              :for="opt in PANE_OPTIONS"
+              :key="opt.value"
+              class="px-2 py-1 rounded-md"
+              :style="{ backgroundColor: uiPrefs().paneMaterial === opt.value ? theme().accentSolid : theme().mutedBg }"
+              @click="updateInterface({ paneMaterial: opt.value })"
+            >
+              <Text class="text-[11px]" :style="{ color: uiPrefs().paneMaterial === opt.value ? theme().accentOnSolid : theme().text }" :text="opt.label" />
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </View>
+
+    <View :if="activePane() === 'hosts'" class="flex flex-col gap-4 max-w-[600px]">
+      <Text class="font-semibold text-[18px]" :style="{ color: theme().text }" :text="'Hosts & Pairing'" />
+      <View class="flex flex-col gap-2 p-4 rounded-xl" :style="{ backgroundColor: theme().surfaceBg, borderWidth: '1px', borderColor: theme().border }">
+        <View :for="h in hosts()" :key="h.id" class="flex flex-row items-center justify-between py-1">
+          <View class="flex flex-row gap-2 items-center">
+            <View class="h-2 w-2 rounded-full" :style="{ backgroundColor: h.connected ? '#10b981' : '#f59e0b' }" />
+            <Text class="font-medium text-[12px]" :style="{ color: theme().text }" :text="h.label" />
+          </View>
+          <Text class="text-[11px]" :style="{ color: theme().textSecondary }" :text="h.kind + (h.connected ? ' · Connected' : ' · Offline')" />
+        </View>
+      </View>
+
+      <View :if="pairInfo()" class="flex flex-col gap-2 p-4 rounded-xl" :style="{ backgroundColor: theme().surfaceBg, borderWidth: '1px', borderColor: theme().border }">
+        <Text class="font-semibold text-[12px]" :style="{ color: theme().text }" :text="'Mobile Pairing URI'" />
+        <Text class="font-mono text-[11px]" :style="{ color: theme().textSecondary }" :text="pairInfo()?.deepLink || ''" />
+        <Text class="font-mono text-[11px]" :style="{ color: theme().textSecondary }" :text="'LAN Web: ' + (pairInfo()?.webUrl || '')" />
+      </View>
+    </View>
+  </ScrollView>
+</View>
