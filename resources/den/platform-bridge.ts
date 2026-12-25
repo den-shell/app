@@ -127,26 +127,109 @@ export async function setNativeAppearance(mode: 'system' | 'light' | 'dark'): Pr
   catch {}
 }
 
+export interface ParsedPairLink {
+  host: string
+  port: number
+  name: string
+  token?: string
+}
+
+/** Parse a `den://pair?host=...&port=...&name=...&token=...` deep link safely. */
+export function parseDenPairUrl(raw: string): ParsedPairLink | null {
+  const trimmed = String(raw || '').trim()
+  if (!/^den:\/\/pair(?:\?|$)/i.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    const host = (parsed.searchParams.get('host') || '').trim()
+    if (!host) return null
+    const rawPort = Number(parsed.searchParams.get('port') || '7878')
+    const port = Number.isFinite(rawPort) && rawPort > 0 && rawPort <= 65535 ? Math.round(rawPort) : 7878
+    const name = (parsed.searchParams.get('name') || host).trim().slice(0, 80)
+    const token = (parsed.searchParams.get('token') || '').trim() || undefined
+    return { host, port, name, token }
+  }
+  catch {
+    return null
+  }
+}
+
+export function onOpenUrl(cb: (url: string) => void): () => void {
+  const stops: Array<() => void> = []
+  try {
+    const craft = craftHandle()
+    const sub = craft?.app?.onUrl ?? craft?.desktop?.onUrl ?? craft?.desktop?.onOpenUrl
+    if (typeof sub === 'function') {
+      const stop = sub((u: unknown) => {
+        if (typeof u === 'string' && u) cb(u)
+      })
+      if (typeof stop === 'function') stops.push(stop)
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onCustom = (ev: Event) => {
+        const url = (ev as CustomEvent<{ url?: string }>).detail?.url
+        if (typeof url === 'string' && url) cb(url)
+      }
+      window.addEventListener('craftOpenUrl', onCustom)
+      stops.push(() => window.removeEventListener('craftOpenUrl', onCustom))
+    }
+  }
+  catch {}
+  return () => {
+    for (const s of stops) { try { s() } catch {} }
+  }
+}
+
+let webChannel: BroadcastChannel | null = null
+function getWebChannel(): BroadcastChannel | null {
+  if (webChannel) return webChannel
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      webChannel = new BroadcastChannel('den-workspace-sync')
+      return webChannel
+    }
+  }
+  catch {}
+  return null
+}
+
 export function notifyOtherWindows(payload: Record<string, unknown>): void {
   try {
     const post = craftHandle()?.desktop?.post
     if (typeof post === 'function') void post(payload)
   }
   catch {}
+  try {
+    getWebChannel()?.postMessage(payload)
+  }
+  catch {}
 }
 
 export function onDesktopMessage(cb: (payload: Record<string, unknown>) => void): () => void {
+  const stops: Array<() => void> = []
   try {
     const sub = craftHandle()?.desktop?.onMessage
     if (typeof sub === 'function') {
       const stop = sub((msg: unknown) => {
         if (msg && typeof msg === 'object') cb(msg as Record<string, unknown>)
       })
-      if (typeof stop === 'function') return stop
+      if (typeof stop === 'function') stops.push(stop)
     }
   }
   catch {}
-  return () => {}
+  try {
+    const ch = getWebChannel()
+    if (ch) {
+      const listener = (ev: MessageEvent) => {
+        if (ev.data && typeof ev.data === 'object') cb(ev.data as Record<string, unknown>)
+      }
+      ch.addEventListener('message', listener)
+      stops.push(() => ch.removeEventListener('message', listener))
+    }
+  }
+  catch {}
+  return () => {
+    for (const s of stops) { try { s() } catch {} }
+  }
 }
 
 export function onDesktopCommand(cb: (id: string) => void): () => void {

@@ -205,8 +205,9 @@ function openSession(s: DenSessionInfo): void {
 
   <View
     :if="hoveredSession()"
-    class="flex flex-col gap-1 mb-2 mx-2 p-2.5 rounded-lg"
+    class="flex flex-col gap-1.5 mb-2 mx-2 p-2.5 rounded-lg"
     :style="{ backgroundColor: theme()?.surfaceBg || '#241d19', borderWidth: '1px', borderColor: theme()?.border || 'rgba(255,255,255,0.1)' }"
+    testID="den-hover-card"
   >
     <View class="flex flex-row items-center justify-between">
       <Text class="font-semibold text-[11px] truncate" :style="{ color: theme()?.text || '#f5efe8' }" :text="hoveredSession()?.name || ''" />
@@ -214,6 +215,23 @@ function openSession(s: DenSessionInfo): void {
     </View>
     <Text class="text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="shortCwd(hoveredSession()?.cwd)" />
     <Text :if="hoveredSession()?.preview" class="font-mono text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="hoveredSession()?.preview || ''" />
+    <View class="flex flex-row gap-1 pt-1" :style="{ borderTopWidth: '1px', borderTopColor: theme()?.border || 'rgba(255,255,255,0.06)' }">
+      <Pressable class="px-1.5 py-0.5 rounded" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)' }" @click="actions()?.splitPane?.(undefined, 'vertical')">
+        <Text class="text-[9px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="'Split'" />
+      </Pressable>
+      <Pressable class="px-1.5 py-0.5 rounded" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)' }" @click="hoveredSession() && actions()?.duplicateSession?.(hoveredSession()!)">
+        <Text class="text-[9px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="'Dup'" />
+      </Pressable>
+      <Pressable class="px-1.5 py-0.5 rounded" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)' }" @click="hoveredSession() && actions()?.pinSession?.(hoveredSession()!)">
+        <Text class="text-[9px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="hoveredSession()?.pinned ? 'Unpin' : 'Pin'" />
+      </Pressable>
+      <Pressable class="px-1.5 py-0.5 rounded" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)' }" @click="hoveredSession() && actions()?.restartSession?.(hoveredSession()!)">
+        <Text class="text-[9px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="'Restart'" />
+      </Pressable>
+      <Pressable class="px-1.5 py-0.5 rounded" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)' }" @click="hoveredSession() && actions()?.killSession?.(hoveredSession()!)">
+        <Text class="text-[9px]" style="color: #ef4444" :text="'Kill'" />
+      </Pressable>
+    </View>
   </View>
 
   <View class="flex flex-row gap-1 items-center justify-between px-2.5 py-2" :style="{ borderTopWidth: '1px', borderTopColor: theme()?.border || 'rgba(255,255,255,0.08)' }">

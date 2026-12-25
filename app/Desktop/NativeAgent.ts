@@ -79,15 +79,14 @@ function detectTailscaleIp(): string | null {
   return null
 }
 
-/** Deterministic, zero-dependency compact SVG placeholder/code matrix for mobile pairing links. */
-function buildPairingBadgeSvg(payload: string): string {
+/** Deterministic 21x21 visual pairing matrix + SVG used identically across macOS, iOS, and Web. */
+function buildPairingMatrix(payload: string): number[][] {
   const size = 21
   let h = 2166136261
   for (let i = 0; i < payload.length; i++) {
     h ^= payload.charCodeAt(i)
     h = Math.imul(h, 16777619)
   }
-  const rects: string[] = []
   const isFinder = (r: number, c: number) =>
     (r < 7 && c < 7) || (r < 7 && c >= size - 7) || (r >= size - 7 && c < 7)
   const finderFill = (r: number, c: number) => {
@@ -95,7 +94,9 @@ function buildPairingBadgeSvg(payload: string): string {
     const lc = c >= size - 7 ? c - (size - 7) : c
     return lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4)
   }
+  const matrix: number[][] = []
   for (let r = 0; r < size; r++) {
+    const row: number[] = []
     for (let c = 0; c < size; c++) {
       let on = false
       if (isFinder(r, c)) {
@@ -106,7 +107,19 @@ function buildPairingBadgeSvg(payload: string): string {
         h = Math.imul(h, 16777619)
         on = ((h >>> 0) & 3) !== 0
       }
-      if (on) rects.push(`<rect x="${c + 2}" y="${r + 2}" width="1" height="1" rx="0.18"/>`)
+      row.push(on ? 1 : 0)
+    }
+    matrix.push(row)
+  }
+  return matrix
+}
+
+function buildPairingBadgeSvg(matrix: number[][]): string {
+  const size = matrix.length
+  const rects: string[] = []
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (matrix[r]?.[c]) rects.push(`<rect x="${c + 2}" y="${r + 2}" width="1" height="1" rx="0.18"/>`)
     }
   }
   const dim = size + 4
@@ -662,6 +675,7 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
         const webUrl = `http://${lanIp}:${port}`
         const tailscaleUrl = tailscaleIp ? `http://${tailscaleIp}:${port}` : null
         const deepLink = `den://pair?host=${encodeURIComponent(tailscaleIp || lanIp)}&port=7878&name=${encodeURIComponent(hostname().replace(/\.local$/, ''))}`
+        const qrMatrix = buildPairingMatrix(deepLink)
         return json({
           host: hostname().replace(/\.local$/, ''),
           lanIp,
@@ -669,7 +683,8 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
           tailscaleUrl,
           deepLink,
           mdnsService: '_den._tcp',
-          qrSvg: buildPairingBadgeSvg(deepLink),
+          qrMatrix,
+          qrSvg: buildPairingBadgeSvg(qrMatrix),
         })
       }
 

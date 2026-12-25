@@ -39,6 +39,22 @@ function copy(label: string, text?: string | null): void {
     </View>
 
     <View :if="pairInfo()" class="flex flex-col gap-3">
+      <View
+        :if="(pairInfo()?.qrMatrix ?? []).length > 0"
+        class="self-center p-2.5 rounded-xl"
+        style="background-color: #fbf9f6"
+        testID="den-pair-qr"
+      >
+        <View :for="row in (pairInfo()?.qrMatrix ?? [])" :key="String(row)" class="flex flex-row">
+          <View
+            :for="cell in row"
+            :key="String(cell)"
+            class="h-[6px] w-[6px]"
+            :style="{ backgroundColor: cell ? '#1a120d' : '#fbf9f6' }"
+          />
+        </View>
+      </View>
+
       <View class="flex flex-col gap-1 p-3 rounded-lg" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.05)' }">
         <Text class="font-semibold text-[10px] tracking-wider uppercase" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="'Den iOS / macOS Deep Link'" />
         <Text class="font-mono text-[11px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="pairInfo()?.deepLink || ''" />

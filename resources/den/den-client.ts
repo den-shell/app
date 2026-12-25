@@ -86,6 +86,7 @@ export interface DenPairInfo {
   tailscaleUrl: string | null
   deepLink: string
   mdnsService: string
+  qrMatrix?: number[][]
   qrSvg: string
 }
 
@@ -117,6 +118,11 @@ export interface DenSharedActions {
   closePane: (paneId?: string) => void
   focusPane: (paneId?: string) => void
   toggleZoom: (paneId?: string) => void
+  equalizeSplits: () => void
+  duplicateSession: (session: DenSessionInfo) => Promise<void>
+  pinSession: (session: DenSessionInfo) => Promise<void>
+  restartSession: (session: DenSessionInfo) => Promise<void>
+  killSession: (session: DenSessionInfo) => Promise<void>
   closeFind: () => void
   searchPane: (hostId: string, sessionId: string, q: string) => Promise<number>
   pasteToPane: (hostId: string, sessionId: string, text: string) => void

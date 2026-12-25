@@ -42,10 +42,13 @@ import {
   onColorSchemeChange,
   onDesktopCommand,
   onDesktopMessage,
+  onOpenUrl,
   openNewWorkspaceWindow,
   openSettingsWindow,
+  parseDenPairUrl,
   setNativeAppMenus,
   startBonjourDiscovery,
+  writeSecret,
 } from '../den/platform-bridge'
 import {
   closeTabPane,
@@ -419,6 +422,29 @@ const sharedActions: DenSharedActions = {
   closePane,
   focusPane,
   toggleZoom,
+  equalizeSplits,
+  duplicateSession: async (session: DenSessionInfo) => {
+    try {
+      const { session: dup } = await denApi.duplicateSession(session.hostId || 'local', session.id)
+      sessions.set([...sessions(), dup])
+      selectSession(dup)
+      flash(`Duplicated ${session.name || session.id}`)
+    }
+    catch {}
+  },
+  pinSession: async (session: DenSessionInfo) => {
+    await denApi.pinSession(session.hostId || 'local', session.id, !session.pinned).catch(() => {})
+    await refreshAll(false)
+  },
+  restartSession: async (session: DenSessionInfo) => {
+    await denApi.restartSession(session.hostId || 'local', session.id).catch(() => {})
+    flash(`Restarted ${session.name || session.id}`)
+    await refreshAll(false)
+  },
+  killSession: async (session: DenSessionInfo) => {
+    await denApi.killSession(session.hostId || 'local', session.id, true).catch(() => {})
+    await refreshAll(false)
+  },
   closeFind: () => findOpen.set(false),
   searchPane: async (hostId: string, sessionId: string, q: string) => {
     try {
@@ -474,6 +500,7 @@ let stopScheme = () => {}
 let stopCmd = () => {}
 let stopMsg = () => {}
 let stopBonjour = () => {}
+let stopOpenUrl = () => {}
 let stopWebKeys = () => {}
 
 onMount(async () => {
@@ -537,6 +564,20 @@ onMount(async () => {
 
   stopBonjour = startBonjourDiscovery((list) => bonjourHosts.set(list))
 
+  stopOpenUrl = onOpenUrl(async (rawUrl) => {
+    const parsed = parseDenPairUrl(rawUrl)
+    if (!parsed) return
+    if (parsed.token) await writeSecret(`den:host-token:${parsed.name}`, parsed.token)
+    await sharedActions.addHost({
+      label: parsed.name,
+      kind: parsed.host.startsWith('100.') ? 'tailscale' : 'tcp',
+      host: parsed.host,
+      port: parsed.port,
+      token: parsed.token,
+    })
+    flash(`Paired with ${parsed.name}`)
+  })
+
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) {
@@ -581,6 +622,7 @@ onDestroy(() => {
   stopCmd()
   stopMsg()
   stopBonjour()
+  stopOpenUrl()
   stopWebKeys()
 })
 </script>
@@ -626,15 +668,25 @@ onDestroy(() => {
             <Text class="text-[11px]" :style="{ color: theme().textSecondary }" :text="sidebarOpen() ? '◧' : '☰'" />
           </Pressable>
           <ScrollView horizontal class="flex flex-1 flex-row gap-1 items-center min-w-0">
-            <Pressable
+            <View
               :for="tab in layout().tabs"
               :key="tab.id"
-              class="flex flex-row gap-1.5 items-center px-2.5 py-1 rounded-md"
+              class="flex flex-row gap-1 items-center px-2 py-1 rounded-md"
               :style="{ backgroundColor: tab.id === layout().activeTabId ? theme().surfaceBg : 'transparent' }"
-              @click="commitLayout({ ...layout(), activeTabId: tab.id })"
             >
-              <Text class="max-w-[140px] font-medium text-[11px] truncate" :style="{ color: tab.id === layout().activeTabId ? theme().text : theme().textSecondary }" :text="tab.title" />
-            </Pressable>
+              <Pressable class="flex flex-row gap-1.5 items-center" @click="commitLayout({ ...layout(), activeTabId: tab.id })">
+                <Text class="max-w-[140px] font-medium text-[11px] truncate" :style="{ color: tab.id === layout().activeTabId ? theme().text : theme().textSecondary }" :text="tab.title" />
+                <Text
+                  :if="collectPanes(tab.root).length > 1"
+                  class="px-1 text-[9px] rounded"
+                  :style="{ backgroundColor: theme().mutedBg, color: theme().textSecondary }"
+                  :text="String(collectPanes(tab.root).length)"
+                />
+              </Pressable>
+              <Pressable class="px-1 rounded" @click="commitLayout({ version: 1, tabs: layout().tabs.filter(t => t.id !== tab.id), activeTabId: layout().activeTabId === tab.id ? (layout().tabs.find(t => t.id !== tab.id)?.id || '') : layout().activeTabId })">
+                <Text class="text-[9px]" :style="{ color: theme().textSecondary }" :text="'×'" />
+              </Pressable>
+            </View>
           </ScrollView>
         </View>
 

@@ -1,0 +1,93 @@
+<script client>
+import type { DenTerminalPalette, DenThemeColors } from '../den/appearance'
+import type { DenPreferences, DenSessionInfo, DenSharedActions } from '../den/den-client'
+import type { PaneLeaf, SplitBranch, SplitNode } from '../den/split-tree'
+
+const node = useReactiveProp<SplitNode | null>('node', null)
+const activePaneId = useReactiveProp<string>('activePaneId', '')
+const sessions = useReactiveProp<DenSessionInfo[]>('sessions', [])
+const wsToken = useReactiveProp<string>('wsToken', '')
+const theme = useReactiveProp<Partial<DenThemeColors>>('theme', {})
+const terminalPalette = useReactiveProp<DenTerminalPalette | null>('terminalPalette', null)
+const prefs = useReactiveProp<Partial<DenPreferences>>('prefs', {})
+const findOpen = useReactiveProp<boolean>('findOpen', false)
+const actions = useReactiveProp<Partial<DenSharedActions>>('actions', {})
+
+const leaf = derived<PaneLeaf | null>(() => {
+  const n = node()
+  return n?.kind === 'pane' ? n : null
+})
+
+const branch = derived<SplitBranch | null>(() => {
+  const n = node()
+  return n?.kind === 'split' ? n : null
+})
+
+const firstGrow = derived<number>(() => {
+  const b = branch()
+  return b ? Math.max(0.15, Math.min(0.85, b.ratio)) : 0.5
+})
+const secondGrow = derived<number>(() => 1 - firstGrow())
+
+function sessionFor(pane: PaneLeaf | null): DenSessionInfo | null {
+  if (!pane) return null
+  return (sessions() ?? []).find(s => s.id === pane.sessionId && (s.hostId || 'local') === (pane.hostId || 'local')) ?? null
+}
+</script>
+
+<View class="flex flex-1 min-h-0 min-w-0">
+  <DenPane
+    :if="leaf()"
+    :pane="leaf()"
+    :session="sessionFor(leaf())"
+    :active="activePaneId() === leaf()?.paneId"
+    :zoomed="false"
+    :wsToken="wsToken()"
+    :theme="theme()"
+    :terminalPalette="terminalPalette()"
+    :prefs="prefs()"
+    :findOpen="findOpen()"
+    :actions="actions()"
+  />
+
+  <SplitView
+    :if="branch()"
+    class="flex flex-1 min-h-0 min-w-0"
+    :class="branch()?.orientation === 'horizontal' ? 'flex-col' : 'flex-row'"
+    :orientation="branch()?.orientation || 'vertical'"
+  >
+    <View class="flex min-h-0 min-w-0" :style="{ flexGrow: firstGrow(), flexBasis: '0px' }">
+      <DenSplitLeafGroup
+        :node="branch()?.first || null"
+        :activePaneId="activePaneId()"
+        :sessions="sessions()"
+        :wsToken="wsToken()"
+        :theme="theme()"
+        :terminalPalette="terminalPalette()"
+        :prefs="prefs()"
+        :findOpen="findOpen()"
+        :actions="actions()"
+      />
+    </View>
+    <Pressable
+      class="shrink-0"
+      :class="branch()?.orientation === 'horizontal' ? 'h-1.5 w-full' : 'w-1.5 h-full'"
+      :style="{ backgroundColor: theme()?.border || 'rgba(255,255,255,0.06)' }"
+      @click="actions()?.equalizeSplits?.()"
+      testID="den-split-divider"
+    />
+    <View class="flex min-h-0 min-w-0" :style="{ flexGrow: secondGrow(), flexBasis: '0px' }">
+      <DenSplitLeafGroup
+        :node="branch()?.second || null"
+        :activePaneId="activePaneId()"
+        :sessions="sessions()"
+        :wsToken="wsToken()"
+        :theme="theme()"
+        :terminalPalette="terminalPalette()"
+        :prefs="prefs()"
+        :findOpen="findOpen()"
+        :actions="actions()"
+      />
+    </View>
+  </SplitView>
+</View>
