@@ -12,7 +12,7 @@ import { hostname, networkInterfaces } from 'node:os'
 import { basename, join } from 'node:path'
 import { ensureLocalDendRunning, resolveDefaultShell, resolveDendBinary } from './dend-manager'
 import { defaultDenDataDir, DenHostStore } from './host-store'
-import { discoverSshConfigHosts, SshTunnelManager } from './ssh-tunnel'
+import { discoverSshConfigHosts, SshTunnelManager, validateSshTarget } from './ssh-tunnel'
 
 export interface DenNativeAgentOptions {
   dataDir?: string
@@ -418,14 +418,16 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
       }
       if (pathname === '/api/hosts' && request.method === 'POST') {
         const body = await readBody(request)
-        const id = String(body.id || body.label || body.host || body.sshTarget || `host-${Date.now()}`)
+        const kind = (body.kind as DenHostConfig['kind']) || 'tcp'
+        const sshTarget = body.sshTarget ? validateSshTarget(String(body.sshTarget)) : undefined
+        const id = String(body.id || body.label || body.host || sshTarget || `host-${Date.now()}`)
         const saved = store.upsertHost({
           id,
           label: String(body.label || id),
-          kind: (body.kind as DenHostConfig['kind']) || 'tcp',
-          host: body.host ? String(body.host) : undefined,
+          kind,
+          host: body.host ? String(body.host).trim() : undefined,
           port: typeof body.port === 'number' ? body.port : (body.port ? Number(body.port) : 7878),
-          sshTarget: body.sshTarget ? String(body.sshTarget) : undefined,
+          sshTarget,
           remotePort: typeof body.remotePort === 'number' ? body.remotePort : 7878,
           autoConnect: body.autoConnect !== false,
         })
@@ -642,11 +644,12 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
         // Remote SSH host: stage files with `scp` into /tmp/den-uploads/
         const savedHost = store.listHosts().find(h => h.id === targetHost)
         if (savedHost?.kind === 'ssh' && savedHost.sshTarget && paths.length > 0) {
+          const safeTarget = validateSshTarget(savedHost.sshTarget)
           const uploaded: string[] = []
           for (const localPath of paths) {
             if (!existsSync(localPath)) continue
             const remotePath = `/tmp/den-upload-${Date.now()}-${basename(localPath).replace(/[^a-zA-Z0-9._-]/g, '_')}`
-            const proc = Bun.spawn(['scp', '-o', 'BatchMode=yes', localPath, `${savedHost.sshTarget}:${remotePath}`], {
+            const proc = Bun.spawn(['scp', '-o', 'BatchMode=yes', '--', localPath, `${safeTarget}:${remotePath}`], {
               stdin: 'ignore',
               stdout: 'ignore',
               stderr: 'pipe',
@@ -655,8 +658,11 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
           }
           return json({ paths: uploaded, shellText: uploaded.length ? `${uploaded.map(shellEscape).join(' ')} ` : '' })
         }
-        // Web browser File base64 upload fallback
+        // Web browser File base64 upload fallback (bounded at 16 MB raw / ~22 MB base64)
         if (typeof body.filename === 'string' && typeof body.base64 === 'string') {
+          if (body.base64.length > 22 * 1024 * 1024) {
+            return json({ error: 'Upload exceeds 16 MB limit' }, 413)
+          }
           const uploadDir = join(dataDir, 'uploads')
           mkdirSync(uploadDir, { recursive: true, mode: 0o700 })
           const safeName = basename(body.filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'upload.bin'

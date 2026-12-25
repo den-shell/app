@@ -150,6 +150,7 @@ function onTerminalEvent(ev: unknown): void {
     :cursorStyle="prefs()?.cursorStyle || 'block'"
     :searchQuery="findOpen() && active() ? searchText() : ''"
     :palette="terminalPalette()"
+    :focused="active()"
     :data-palette="paletteJson()"
     :data-active="active() ? '1' : '0'"
     @filedrop="onTerminalEvent($event)"

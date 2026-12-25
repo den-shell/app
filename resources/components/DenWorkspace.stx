@@ -27,6 +27,7 @@ import {
   connectDenEvents,
   denApi,
   setResolvedWsOrigin,
+  setResolvedWsToken,
   syncDesktopIndicators,
 } from '../den/den-client'
 import {
@@ -560,10 +561,15 @@ let stopOpenUrl = () => {}
 let stopWebKeys = () => {}
 
 onMount(async () => {
-  wsToken.set(await fetchWsToken())
+  const nativeTok = await fetchWsToken()
+  if (nativeTok) wsToken.set(nativeTok)
   if (!isNativeDesktop()) {
     const st = await denApi.status().catch(() => null)
     if (st?.wsOrigin) setResolvedWsOrigin(st.wsOrigin)
+    if (st?.wsToken) {
+      setResolvedWsToken(st.wsToken)
+      if (!wsToken()) wsToken.set(st.wsToken)
+    }
   }
   setNativeAppMenus(buildDenAppMenus(viewMenuItems(uiPrefs())))
   void denApi.setThemeScheme(effectiveScheme()).catch(() => {})
@@ -670,8 +676,21 @@ onMount(async () => {
         if (tab) { e.preventDefault(); commitLayout({ ...layout(), activeTabId: tab.id }) }
       }
     }
+    const onSplitResize = (e: Event) => {
+      const detail = (e as CustomEvent<{ splitId?: string, ratio?: number }>).detail
+      const tab = activeTab()
+      if (!tab || !detail?.splitId || typeof detail.ratio !== 'number') return
+      const nextRoot = setSplitRatioNode(tab.root, detail.splitId, detail.ratio)
+      if (nextRoot === tab.root) return
+      const cur = layout()
+      commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? { ...tab, root: nextRoot } : t) })
+    }
     window.addEventListener('keydown', onKeyDown)
-    stopWebKeys = () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('den:split-resize', onSplitResize)
+    stopWebKeys = () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('den:split-resize', onSplitResize)
+    }
   }
 })
 

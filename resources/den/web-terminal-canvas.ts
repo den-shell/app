@@ -341,6 +341,8 @@ function drawBoxOrBlockGlyph(ctx: CanvasRenderingContext2D, ch: string, x: numbe
 class WebTerminalInstance {
   private host: HTMLElement
   private canvas: HTMLCanvasElement
+  private imeInput: HTMLTextAreaElement
+  private composing = false
   private ctx: CanvasRenderingContext2D
   private ws: WebSocket | null = null
   private ro: ResizeObserver | null = null
@@ -381,8 +383,17 @@ class WebTerminalInstance {
     this.canvas = document.createElement('canvas')
     this.canvas.style.cssText = 'display:block;width:100%;height:100%;cursor:text;outline:none;'
     this.canvas.tabIndex = 0
+    this.imeInput = document.createElement('textarea')
+    this.imeInput.setAttribute('aria-hidden', 'true')
+    this.imeInput.setAttribute('autocomplete', 'off')
+    this.imeInput.setAttribute('autocorrect', 'off')
+    this.imeInput.setAttribute('autocapitalize', 'off')
+    this.imeInput.setAttribute('spellcheck', 'false')
+    this.imeInput.tabIndex = -1
+    this.imeInput.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0;margin:0;resize:none;'
     this.host.innerHTML = ''
     this.host.appendChild(this.canvas)
+    this.host.appendChild(this.imeInput)
     const ctx = this.canvas.getContext('2d', { alpha: false })
     if (!ctx) throw new Error('2D canvas unavailable')
     this.ctx = ctx
@@ -589,12 +600,59 @@ class WebTerminalInstance {
       this.focused = true
       this.cursorBlinkOn = true
       this.sendJson({ op: 'focus', focused: true })
+      this.imeInput.focus({ preventScroll: true })
       this.scheduleDraw()
     })
+    this.imeInput.addEventListener('focus', () => {
+      if (!this.focused) {
+        this.focused = true
+        this.cursorBlinkOn = true
+        this.sendJson({ op: 'focus', focused: true })
+        this.scheduleDraw()
+      }
+    })
+    this.imeInput.addEventListener('blur', () => {
+      if (document.activeElement !== this.canvas) {
+        this.focused = false
+        this.composing = false
+        this.sendJson({ op: 'focus', focused: false })
+        this.scheduleDraw()
+      }
+    })
+    this.imeInput.addEventListener('compositionstart', () => { this.composing = true })
+    this.imeInput.addEventListener('compositionend', (e) => {
+      this.composing = false
+      const text = e.data || this.imeInput.value
+      this.imeInput.value = ''
+      if (text) this.sendJson({ op: 'input', text })
+    })
+    this.imeInput.addEventListener('input', () => {
+      if (this.composing) return
+      const text = this.imeInput.value
+      this.imeInput.value = ''
+      if (text) this.sendJson({ op: 'input', text })
+    })
+    this.imeInput.addEventListener('keydown', (e) => {
+      if (this.composing || e.isComposing || e.key === 'Process') return
+      this.handleKeyDown(e)
+    })
+    this.imeInput.addEventListener('paste', (e) => {
+      const text = e.clipboardData?.getData('text/plain')
+      if (!text) return
+      e.preventDefault()
+      this.imeInput.value = ''
+      if (text.includes('\n')) {
+        this.host.dispatchEvent(new CustomEvent('den:multiline-paste', { bubbles: true, detail: { text, sessionId: this.sessionId, hostId: this.hostId } }))
+        return
+      }
+      this.sendJson({ op: 'input', text, paste: true })
+    })
     this.canvas.addEventListener('blur', () => {
-      this.focused = false
-      this.sendJson({ op: 'focus', focused: false })
-      this.scheduleDraw()
+      if (document.activeElement !== this.imeInput) {
+        this.focused = false
+        this.sendJson({ op: 'focus', focused: false })
+        this.scheduleDraw()
+      }
     })
 
     this.canvas.addEventListener('mousedown', (e) => {
@@ -878,6 +936,8 @@ class WebTerminalInstance {
     if (s.scrollOffsetRows === 0 && s.cursorVisible && (this.cursorBlinkOn || !this.focused || !s.cursorBlink)) {
       const cx = this.padX + s.cursorX * this.cellW
       const cy = this.padY + s.cursorY * this.cellH
+      this.imeInput.style.left = `${Math.round(cx)}px`
+      this.imeInput.style.top = `${Math.round(cy)}px`
       ctx.fillStyle = this.palette.cursor
       ctx.strokeStyle = this.palette.cursor
       if (!this.focused) {
@@ -982,4 +1042,54 @@ export function mountWebTerminals(root: ParentNode = document): () => void {
 
   observer.observe(root instanceof Document ? root.body : root, { childList: true, subtree: true })
   return () => observer.disconnect()
+}
+
+/**
+ * Enable smooth 60/120 FPS mouse-drag split divider resizing for `[data-split-divider="1"]`
+ * elements in browser environments, dispatching `den:split-resize` to `DenWorkspace`.
+ */
+export function mountSplitDividers(root: ParentNode = document): () => void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return () => {}
+  let dragging: { splitId: string, orientation: 'horizontal' | 'vertical', container: HTMLElement } | null = null
+
+  const onMouseDown = (e: Event) => {
+    const me = e as MouseEvent
+    const target = (me.target as HTMLElement | null)?.closest?.('[data-split-divider="1"]') as HTMLElement | null
+    if (!target) return
+    const splitId = target.getAttribute('data-split-id') || ''
+    const orientation = target.getAttribute('data-orientation') === 'horizontal' ? 'horizontal' : 'vertical'
+    const container = target.parentElement
+    if (!splitId || !container) return
+    me.preventDefault()
+    dragging = { splitId, orientation, container }
+    document.body.style.cursor = orientation === 'horizontal' ? 'row-resize' : 'col-resize'
+  }
+
+  const onMouseMove = (me: MouseEvent) => {
+    if (!dragging) return
+    const rect = dragging.container.getBoundingClientRect()
+    const raw = dragging.orientation === 'horizontal'
+      ? (me.clientY - rect.top) / Math.max(1, rect.height)
+      : (me.clientX - rect.left) / Math.max(1, rect.width)
+    const ratio = Math.max(0.15, Math.min(0.85, raw))
+    window.dispatchEvent(new CustomEvent('den:split-resize', { detail: { splitId: dragging.splitId, ratio } }))
+  }
+
+  const onMouseUp = () => {
+    if (!dragging) return
+    dragging = null
+    document.body.style.cursor = ''
+  }
+
+  const targetNode = root instanceof Document ? root.body : root
+  targetNode.addEventListener('mousedown', onMouseDown)
+  window.addEventListener('mousemove', onMouseMove)
+  window.addEventListener('mouseup', onMouseUp)
+
+  return () => {
+    targetNode.removeEventListener('mousedown', onMouseDown)
+    window.removeEventListener('mousemove', onMouseMove)
+    window.removeEventListener('mouseup', onMouseUp)
+    document.body.style.cursor = ''
+  }
 }

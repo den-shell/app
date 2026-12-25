@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { route } from '@stacksjs/router'
 import { denAgent } from '../app/Desktop/NativeAgent'
 
@@ -7,21 +8,45 @@ import { denAgent } from '../app/Desktop/NativeAgent'
  * session, multi-host, SSH tunnel, pairing, and workspace capabilities.
  */
 let webWsOrigin = ''
+let webWsToken = ''
 let webWsServer: ReturnType<typeof Bun.serve> | null = null
 
-function ensureWebWsServer(): string {
-  if (webWsOrigin) return webWsOrigin
+function tokensMatch(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false
+  try {
+    return timingSafeEqual(Buffer.from(a), Buffer.from(b))
+  }
+  catch {
+    return false
+  }
+}
+
+export function ensureWebWsServer(): { wsOrigin: string, wsToken: string } {
+  if (webWsOrigin && webWsToken) return { wsOrigin: webWsOrigin, wsToken: webWsToken }
+  webWsToken = randomBytes(32).toString('hex')
   try {
     webWsServer = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
-      fetch: (req, srv) => denAgent.handler(req, srv),
+      fetch: (req, srv) => {
+        const url = new URL(req.url)
+        const authHeader = req.headers.get('authorization') || ''
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : ''
+        const provided = url.searchParams.get('token') || bearer
+        if (!tokensMatch(provided, webWsToken)) {
+          return new Response(JSON.stringify({ error: 'Unauthorized WebSocket token' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          })
+        }
+        return denAgent.handler(req, srv)
+      },
       websocket: denAgent.websocket,
     })
     webWsOrigin = `ws://127.0.0.1:${webWsServer.port}`
   }
   catch {}
-  return webWsOrigin
+  return { wsOrigin: webWsOrigin, wsToken: webWsToken }
 }
 
 async function proxyToDenAgent(request: Request): Promise<Response> {
@@ -29,9 +54,9 @@ async function proxyToDenAgent(request: Request): Promise<Response> {
   if (url.pathname === '/api/desktop/status' || url.pathname === '/api/terminal/health') {
     const ws = ensureWebWsServer()
     const res = await denAgent.handler(request)
-    if (res && ws) {
+    if (res && ws.wsOrigin) {
       const data = await res.json() as Record<string, unknown>
-      return new Response(JSON.stringify({ ...data, wsOrigin: ws }), {
+      return new Response(JSON.stringify({ ...data, wsOrigin: ws.wsOrigin, wsToken: ws.wsToken }), {
         status: res.status,
         headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-store' },
       })

@@ -77,9 +77,12 @@ function sessionFor(pane: PaneLeaf | null): DenSessionInfo | null {
     </View>
     <Pressable
       class="shrink-0"
-      :class="branch()?.orientation === 'horizontal' ? 'h-1.5 w-full' : 'w-1.5 h-full'"
+      :class="branch()?.orientation === 'horizontal' ? 'h-1.5 w-full cursor-row-resize' : 'w-1.5 h-full cursor-col-resize'"
       :style="{ backgroundColor: theme()?.border || 'rgba(255,255,255,0.06)' }"
-      @click="actions()?.equalizeSplits?.()"
+      data-split-divider="1"
+      :data-split-id="branch()?.splitId || ''"
+      :data-orientation="branch()?.orientation || 'vertical'"
+      @dblclick="actions()?.equalizeSplits?.()"
       testID="den-split-divider"
     />
     <View class="flex flex-col gap-1.5 min-h-0 min-w-0" :style="{ flexGrow: secondGrow(), flexBasis: '0px' }">

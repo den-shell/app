@@ -10,6 +10,18 @@ export interface SshConfigHost {
   port?: number
 }
 
+/**
+ * Validate an SSH target (`alias` or `user@host`) against OpenSSH option
+ * injection (`-oProxyCommand=...`) and whitespace/control characters.
+ */
+export function validateSshTarget(raw: string): string {
+  const target = String(raw || '').trim()
+  if (!target || target.length > 255) throw new Error('Invalid SSH target')
+  if (target.startsWith('-')) throw new Error('SSH target must not start with "-"')
+  if (/[\s\0\r\n;|&`$()<>\\'"`!]/.test(target)) throw new Error('SSH target contains forbidden characters')
+  return target
+}
+
 /** Parse `~/.ssh/config` for non-wildcard host aliases so users can connect remote `dend` boxes in one click. */
 export function discoverSshConfigHosts(configPath: string = join(homedir(), '.ssh', 'config')): SshConfigHost[] {
   if (!existsSync(configPath)) return []
@@ -87,8 +99,10 @@ export class SshTunnelManager {
   private readonly tunnels = new Map<string, ActiveSshTunnel>()
 
   async ensureTunnel(hostId: string, sshTarget: string, remotePort = 7878): Promise<ActiveSshTunnel> {
+    const safeTarget = validateSshTarget(sshTarget)
+    const safeRemotePort = Number.isInteger(remotePort) && remotePort > 0 && remotePort <= 65535 ? remotePort : 7878
     const existing = this.tunnels.get(hostId)
-    if (existing && existing.sshTarget === sshTarget && existing.remotePort === remotePort)
+    if (existing && existing.sshTarget === safeTarget && existing.remotePort === safeRemotePort)
       return existing
     existing?.stop()
 
@@ -101,8 +115,9 @@ export class SshTunnelManager {
       '-o', 'ServerAliveInterval=15',
       '-o', 'ServerAliveCountMax=3',
       '-o', 'ConnectTimeout=8',
-      '-L', `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`,
-      sshTarget,
+      '-L', `127.0.0.1:${localPort}:127.0.0.1:${safeRemotePort}`,
+      '--',
+      safeTarget,
     ], {
       stdin: 'ignore',
       stdout: 'ignore',
@@ -121,7 +136,7 @@ export class SshTunnelManager {
       }
     }
 
-    const tunnel: ActiveSshTunnel = { hostId, sshTarget, localPort, remotePort, stop }
+    const tunnel: ActiveSshTunnel = { hostId, sshTarget: safeTarget, localPort, remotePort: safeRemotePort, stop }
     this.tunnels.set(hostId, tunnel)
     void child.exited.then(() => {
       if (this.tunnels.get(hostId) === tunnel) this.tunnels.delete(hostId)

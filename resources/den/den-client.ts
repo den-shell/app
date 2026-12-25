@@ -305,25 +305,32 @@ export function shortCwd(cwd?: string): string {
 }
 
 let resolvedWsOrigin = ''
+let resolvedWsToken = ''
 
 export function setResolvedWsOrigin(origin: string): void {
   if (origin && /^wss?:\/\//i.test(origin)) resolvedWsOrigin = origin.replace(/\/+$/, '')
 }
 
+export function setResolvedWsToken(token: string): void {
+  if (token) resolvedWsToken = token
+}
+
 export function terminalWsEndpoint(hostId: string, sessionId: string, wsToken?: string): string {
   const base = resolvedWsOrigin || toWsOrigin(getAppOrigin())
+  const tok = wsToken || resolvedWsToken
   const params = new URLSearchParams({
     hostId: hostId || 'local',
     format: 'runs',
     diff: '1',
   })
-  if (wsToken) params.set('token', wsToken)
+  if (tok) params.set('token', tok)
   return `${base}/ws/terminal/${encodeURIComponent(sessionId)}?${params.toString()}`
 }
 
 export function eventsWsEndpoint(wsToken?: string): string {
   const base = resolvedWsOrigin || toWsOrigin(getAppOrigin())
-  return wsToken ? `${base}/ws/events?token=${encodeURIComponent(wsToken)}` : `${base}/ws/events`
+  const tok = wsToken || resolvedWsToken
+  return tok ? `${base}/ws/events?token=${encodeURIComponent(tok)}` : `${base}/ws/events`
 }
 
 async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -342,7 +349,7 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const denApi = {
-  status: () => apiJson<{ ok: boolean, socketPath: string, dendBinary: string | null, defaultShell: string, hosts: DenHostStatus[], wsOrigin?: string }>('/api/desktop/status'),
+  status: () => apiJson<{ ok: boolean, socketPath: string, dendBinary: string | null, defaultShell: string, hosts: DenHostStatus[], wsOrigin?: string, wsToken?: string }>('/api/desktop/status'),
   listHosts: () => apiJson<{ hosts: DenHostStatus[], saved: DenSavedHost[], sshConfig: DenSshConfigHost[] }>('/api/hosts'),
   upsertHost: (payload: Partial<DenSavedHost> & { token?: string }) =>
     apiJson<{ host: DenSavedHost, hosts: DenHostStatus[] }>('/api/hosts', { method: 'POST', body: JSON.stringify(payload) }),
@@ -403,7 +410,7 @@ export function connectDenEvents(handlers: {
 
   async function open() {
     if (closed || typeof WebSocket === 'undefined') return
-    const token = await fetchWsToken()
+    const token = (await fetchWsToken()) || resolvedWsToken
     if (closed) return
     try {
       ws = new WebSocket(eventsWsEndpoint(token))

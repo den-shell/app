@@ -5,14 +5,17 @@ const pageTitle = 'Workspace'
 const pageDescription = 'Multi-host Den shell workspace with split panes, Activity Mode, and 41 Rex palettes.'
 </script>
 <script client>
-import { mountWebTerminals } from '../den/web-terminal-canvas'
+import { mountSplitDividers, mountWebTerminals } from '../den/web-terminal-canvas'
 
 let stopWebTerminals = () => {}
+let stopSplitDividers = () => {}
 onMount(() => {
   stopWebTerminals = mountWebTerminals(document)
+  stopSplitDividers = mountSplitDividers(document)
 })
 onDestroy(() => {
   stopWebTerminals()
+  stopSplitDividers()
 })
 </script>
 <div class="flex overflow-hidden flex-col h-full w-full">
