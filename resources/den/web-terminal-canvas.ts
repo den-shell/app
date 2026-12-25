@@ -370,6 +370,10 @@ class WebTerminalInstance {
   private padX = 12
   private padY = 8
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private reconnectAttempt = 0
+  private connectionState: 'connecting' | 'open' | 'reconnecting' = 'connecting'
+  private isActivePane = false
+  private onWindowMouseUp: (e: MouseEvent) => void
   private disposed = false
 
   constructor(host: HTMLElement) {
@@ -383,11 +387,26 @@ class WebTerminalInstance {
     if (!ctx) throw new Error('2D canvas unavailable')
     this.ctx = ctx
 
+    this.onWindowMouseUp = (e: MouseEvent) => {
+      if (this.state.mouseTracking && !e.shiftKey && e.target === this.canvas) {
+        const { row, col } = this.cellFromMouseEvent(e)
+        this.sendJson({ op: 'mouse', action: 'release', button: e.button, col: col + 1, row: row + 1 })
+      }
+      if (this.selecting) {
+        this.selecting = false
+        if (this.selection && this.selection.startRow === this.selection.endRow && this.selection.startCol === this.selection.endCol) {
+          this.selection = null
+          this.scheduleDraw()
+        }
+      }
+    }
+
     this.readAttrs()
     this.measureCell()
     this.bindEvents()
     this.connect()
     this.scheduleDraw()
+    if (this.isActivePane) this.canvas.focus()
 
     this.blinkTimer = setInterval(() => {
       if (this.focused && this.state.cursorVisible && this.state.cursorBlink) {
@@ -406,9 +425,11 @@ class WebTerminalInstance {
     const nextOpt = (this.host.getAttribute('data-option-as-meta') || 'left') as 'left' | 'both' | 'none'
     const nextSearch = this.host.getAttribute('data-search-query') || ''
     const nextPalette = parsePaletteAttr(this.host.getAttribute('data-palette'))
+    const nextActive = this.host.getAttribute('data-active') === '1'
 
     const endpointChanged = nextEndpoint !== this.endpoint || nextSessionId !== this.sessionId || nextHostId !== this.hostId
     const fontChanged = nextFontSize !== this.fontSize || nextFontFamily !== this.fontFamily
+    const becameActive = nextActive && !this.isActivePane
 
     this.endpoint = nextEndpoint
     this.sessionId = nextSessionId
@@ -418,8 +439,10 @@ class WebTerminalInstance {
     this.optionAsMeta = nextOpt
     this.searchQuery = nextSearch
     this.palette = nextPalette
+    this.isActivePane = nextActive
 
     if (fontChanged) this.measureCell()
+    if (becameActive) this.canvas.focus()
     return endpointChanged
   }
 
@@ -463,9 +486,12 @@ class WebTerminalInstance {
       return
     }
     try {
+      this.connectionState = this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting'
       const ws = new WebSocket(this.endpoint)
       this.ws = ws
       ws.onopen = () => {
+        this.reconnectAttempt = 0
+        this.connectionState = 'open'
         ws.send(JSON.stringify({
           op: 'attach',
           id: this.sessionId,
@@ -477,6 +503,7 @@ class WebTerminalInstance {
           resize: true,
           ...(this.state.lastSeq > 0 ? { since_seq: this.state.lastSeq } : {}),
         }))
+        this.scheduleDraw()
       }
       ws.onmessage = (ev) => {
         try {
@@ -494,7 +521,11 @@ class WebTerminalInstance {
       ws.onclose = () => {
         if (!this.disposed && this.ws === ws) {
           this.ws = null
-          this.reconnectTimer = setTimeout(() => this.connect(), 1200)
+          this.connectionState = 'reconnecting'
+          const delay = Math.min(8000, 400 * 2 ** Math.min(this.reconnectAttempt, 4))
+          this.reconnectAttempt += 1
+          this.scheduleDraw()
+          this.reconnectTimer = setTimeout(() => this.connect(), delay)
         }
       }
     }
@@ -617,19 +648,7 @@ class WebTerminalInstance {
       }
     })
 
-    window.addEventListener('mouseup', (e) => {
-      if (this.state.mouseTracking && !e.shiftKey && e.target === this.canvas) {
-        const { row, col } = this.cellFromMouseEvent(e)
-        this.sendJson({ op: 'mouse', action: 'release', button: e.button, col: col + 1, row: row + 1 })
-      }
-      if (this.selecting) {
-        this.selecting = false
-        if (this.selection && this.selection.startRow === this.selection.endRow && this.selection.startCol === this.selection.endCol) {
-          this.selection = null
-          this.scheduleDraw()
-        }
-      }
-    })
+    window.addEventListener('mouseup', this.onWindowMouseUp)
 
     this.canvas.addEventListener('keydown', (e) => this.handleKeyDown(e))
     this.canvas.addEventListener('paste', (e) => {
@@ -891,6 +910,19 @@ class WebTerminalInstance {
       ctx.fill()
     }
 
+    // Subtle reconnecting pill when socket drops
+    if (this.connectionState === 'reconnecting' && this.sessionId) {
+      const label = 'Reconnecting to dend…'
+      ctx.font = `500 11px -apple-system, BlinkMacSystemFont, sans-serif`
+      const tw = ctx.measureText(label).width + 18
+      ctx.fillStyle = 'rgba(242, 92, 25, 0.92)'
+      ctx.beginPath()
+      ctx.roundRect(w - tw - 12, 10, tw, 22, 6)
+      ctx.fill()
+      ctx.fillStyle = '#ffffff'
+      ctx.fillText(label, w - tw - 3, 15)
+    }
+
     ctx.restore()
   }
 
@@ -899,6 +931,7 @@ class WebTerminalInstance {
     if (this.rafId !== null) cancelAnimationFrame(this.rafId)
     if (this.blinkTimer) clearInterval(this.blinkTimer)
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    window.removeEventListener('mouseup', this.onWindowMouseUp)
     this.ro?.disconnect()
     this.mo?.disconnect()
     try { this.ws?.close() } catch {}

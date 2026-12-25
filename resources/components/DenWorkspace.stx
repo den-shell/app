@@ -58,6 +58,8 @@ import {
   equalizeSplitNode,
   findPane,
   parseWorkspaceLayout,
+  reorderTabs,
+  setSplitRatioNode,
   splitActivePane,
   toggleZoomPane,
 } from '../den/split-tree'
@@ -104,6 +106,8 @@ const hostsModalOpen = state<boolean>(false)
 const pairModalOpen = state<boolean>(false)
 const inlineSettingsOpen = state<boolean>(false)
 const findOpen = state<boolean>(false)
+const renamingTabId = state<string>('')
+const renameDraft = state<string>('')
 const pendingPrompt = state<DenPendingPrompt | null>(null)
 const pairInfo = state<DenPairInfo | null>(null)
 
@@ -293,6 +297,50 @@ function equalizeSplits(): void {
   commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? nextTab : t) })
 }
 
+function nudgeSplitRatio(delta: number): void {
+  const tab = activeTab()
+  if (!tab || tab.root.kind !== 'split') return
+  const nextRoot = setSplitRatioNode(tab.root, tab.root.splitId, tab.root.ratio + delta)
+  const cur = layout()
+  commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? { ...tab, root: nextRoot } : t) })
+}
+
+function moveActiveTab(delta: -1 | 1): void {
+  const cur = layout()
+  const idx = cur.tabs.findIndex(t => t.id === cur.activeTabId)
+  if (idx < 0) return
+  const targetIdx = idx + delta
+  if (targetIdx < 0 || targetIdx >= cur.tabs.length) return
+  const reordered = reorderTabs(cur.tabs, cur.tabs[idx]!.id, cur.tabs[targetIdx]!.id)
+  commitLayout({ ...cur, tabs: reordered })
+}
+
+function startRenameTab(tab: WorkspaceTab): void {
+  renamingTabId.set(tab.id)
+  renameDraft.set(tab.title)
+}
+
+function extractRenameValue(ev: unknown): string {
+  const obj = ev as { target?: { value?: string }, value?: string } | null
+  return String(obj?.target?.value ?? obj?.value ?? '')
+}
+
+async function commitRenameTab(): Promise<void> {
+  const tid = renamingTabId()
+  const nextTitle = renameDraft().trim()
+  renamingTabId.set('')
+  if (!tid || !nextTitle) return
+  const cur = layout()
+  const targetTab = cur.tabs.find(t => t.id === tid)
+  if (!targetTab) return
+  commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tid ? { ...t, title: nextTitle } : t) })
+  const primaryPane = findPane(targetTab.root, targetTab.activePaneId) ?? collectPanes(targetTab.root)[0]
+  if (primaryPane) {
+    await denApi.renameSession(primaryPane.hostId, primaryPane.sessionId, nextTitle).catch(() => {})
+    await refreshAll(false)
+  }
+}
+
 async function openPairModal(): Promise<void> {
   pairModalOpen.set(true)
   try { pairInfo.set(await denApi.getPairInfo()) } catch {}
@@ -313,6 +361,8 @@ async function handleCommand(id: string): Promise<void> {
   if (id === 'pane:close') return closePane()
   if (id === 'pane:next') return cyclePane(1)
   if (id === 'pane:prev') return cyclePane(-1)
+  if (id === 'tab:move-left') return moveActiveTab(-1)
+  if (id === 'tab:move-right') return moveActiveTab(1)
   if (id === 'pane:find') return void findOpen.set(!findOpen())
   if (id === 'palette:open') return void paletteOpen.set(!paletteOpen())
   if (id === 'view:activity') return void activityMode.set(!activityMode())
@@ -375,6 +425,11 @@ const paletteCommands = derived<DenCommandItem[]>(() => {
     { id: 'cmd-split-h', title: 'Split Pane Down', shortcut: '⇧⌘D', category: 'Layout', run: () => handleCommand('pane:split-h') },
     { id: 'cmd-zoom', title: 'Toggle Zoom Active Pane', shortcut: '⌘⇧↩', category: 'Layout', run: () => handleCommand('pane:zoom') },
     { id: 'cmd-equalize', title: 'Equalize Split Panes', category: 'Layout', run: () => handleCommand('pane:equalize') },
+    { id: 'cmd-grow-split', title: 'Widen Primary Split Pane', shortcut: '⌥⌘→', category: 'Layout', run: () => nudgeSplitRatio(0.06) },
+    { id: 'cmd-shrink-split', title: 'Narrow Primary Split Pane', shortcut: '⌥⌘←', category: 'Layout', run: () => nudgeSplitRatio(-0.06) },
+    { id: 'cmd-rename-tab', title: 'Rename Active Tab / Session', category: 'Session', run: () => { const t = activeTab(); if (t) startRenameTab(t) } },
+    { id: 'cmd-move-tab-l', title: 'Move Active Tab Left', shortcut: '⌘⇧[', category: 'Layout', run: () => moveActiveTab(-1) },
+    { id: 'cmd-move-tab-r', title: 'Move Active Tab Right', shortcut: '⌘⇧]', category: 'Layout', run: () => moveActiveTab(1) },
     { id: 'cmd-activity', title: activityMode() ? 'Switch to Sessions View' : 'Switch to Activity Mode', shortcut: '⌘.', category: 'View', run: () => handleCommand('view:activity') },
     { id: 'cmd-find', title: 'Find in Terminal Scrollback', shortcut: '⌘F', category: 'Session', run: () => handleCommand('pane:find') },
     { id: 'cmd-clear', title: 'Clear Active Terminal', shortcut: '⇧⌘K', category: 'Session', run: () => handleCommand('session:clear') },
@@ -423,6 +478,7 @@ const sharedActions: DenSharedActions = {
   focusPane,
   toggleZoom,
   equalizeSplits,
+  nudgeSplitRatio,
   duplicateSession: async (session: DenSessionInfo) => {
     try {
       const { session: dup } = await denApi.duplicateSession(session.hostId || 'local', session.id)
@@ -600,8 +656,12 @@ onMount(async () => {
       else if (k === '.') { e.preventDefault(); void handleCommand('view:activity') }
       else if (k === 'f') { e.preventDefault(); void handleCommand('pane:find') }
       else if (k === ',') { e.preventDefault(); void handleCommand('settings:open') }
-      else if (k === ']') { e.preventDefault(); void handleCommand('pane:next') }
-      else if (k === '[') { e.preventDefault(); void handleCommand('pane:prev') }
+      else if (k === ']' && !e.shiftKey) { e.preventDefault(); void handleCommand('pane:next') }
+      else if (k === '[' && !e.shiftKey) { e.preventDefault(); void handleCommand('pane:prev') }
+      else if (k === ']' && e.shiftKey) { e.preventDefault(); void handleCommand('tab:move-right') }
+      else if (k === '[' && e.shiftKey) { e.preventDefault(); void handleCommand('tab:move-left') }
+      else if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); nudgeSplitRatio(0.06) }
+      else if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); nudgeSplitRatio(-0.06) }
       else if (k === 's') { e.preventDefault(); void handleCommand('workspace:save') }
       else if (k === 'r' && e.shiftKey) { e.preventDefault(); void handleCommand('workspace:restore') }
       else if (k >= '1' && k <= '9') {
@@ -674,7 +734,25 @@ onDestroy(() => {
               class="flex flex-row gap-1 items-center px-2 py-1 rounded-md"
               :style="{ backgroundColor: tab.id === layout().activeTabId ? theme().surfaceBg : 'transparent' }"
             >
-              <Pressable class="flex flex-row gap-1.5 items-center" @click="commitLayout({ ...layout(), activeTabId: tab.id })">
+              <View :if="renamingTabId() === tab.id" class="flex flex-row gap-1 items-center">
+                <TextInput
+                  class="px-1.5 py-0.5 w-[110px] text-[11px] rounded"
+                  :style="{ backgroundColor: theme().mutedBg, color: theme().text }"
+                  :value="renameDraft()"
+                  @input="renameDraft.set(extractRenameValue($event))"
+                  @blur="commitRenameTab()"
+                  testID="den-tab-rename-input"
+                />
+                <Pressable class="px-1 py-0.5 rounded" :style="{ backgroundColor: theme().accentSolid }" @click="commitRenameTab()">
+                  <Text class="text-[9px] text-white" :text="'✓'" />
+                </Pressable>
+              </View>
+              <Pressable
+                :if="renamingTabId() !== tab.id"
+                class="flex flex-row gap-1.5 items-center"
+                @click="commitLayout({ ...layout(), activeTabId: tab.id })"
+                @dblclick="startRenameTab(tab)"
+              >
                 <Text class="max-w-[140px] font-medium text-[11px] truncate" :style="{ color: tab.id === layout().activeTabId ? theme().text : theme().textSecondary }" :text="tab.title" />
                 <Text
                   :if="collectPanes(tab.root).length > 1"

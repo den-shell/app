@@ -151,6 +151,7 @@ function onTerminalEvent(ev: unknown): void {
     :searchQuery="findOpen() && active() ? searchText() : ''"
     :palette="terminalPalette()"
     :data-palette="paletteJson()"
+    :data-active="active() ? '1' : '0'"
     @filedrop="onTerminalEvent($event)"
     @den:multiline-paste="onTerminalEvent($event)"
   />

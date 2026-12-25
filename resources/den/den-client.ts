@@ -119,6 +119,7 @@ export interface DenSharedActions {
   focusPane: (paneId?: string) => void
   toggleZoom: (paneId?: string) => void
   equalizeSplits: () => void
+  nudgeSplitRatio: (delta: number) => void
   duplicateSession: (session: DenSessionInfo) => Promise<void>
   pinSession: (session: DenSessionInfo) => Promise<void>
   restartSession: (session: DenSessionInfo) => Promise<void>
@@ -507,6 +508,8 @@ export function buildDenAppMenus(viewItems: ReadonlyArray<object> = []): Array<R
         { id: 'sep-view-1', label: '', separator: true },
         { id: 'pane:next', label: 'Next Pane', shortcut: 'Cmd+]' },
         { id: 'pane:prev', label: 'Previous Pane', shortcut: 'Cmd+[' },
+        { id: 'tab:move-left', label: 'Move Tab Left', shortcut: 'Cmd+Shift+[' },
+        { id: 'tab:move-right', label: 'Move Tab Right', shortcut: 'Cmd+Shift+]' },
         { id: 'sep-view-2', label: '', separator: true },
         ...viewItems,
       ],
