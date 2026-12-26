@@ -131,6 +131,16 @@ describe('Den NativeAgent integration', () => {
     })
     expect(pinRes.status).toBe(200)
 
+    const metaRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}/meta`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ group: 'backend', tab_id: 'tab-1', restart_cmd: 'den' }),
+    })
+    expect(metaRes.status).toBe(200)
+
+    const scrollRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}/scrollback?offset=0&limit=50`)
+    expect(scrollRes.status).toBe(200)
+
     const searchRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}/search?q=DEN_LIVE_OK`)
     expect(searchRes.status).toBe(200)
 

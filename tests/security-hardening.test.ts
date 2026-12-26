@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDenNativeAgent } from '../app/Desktop/NativeAgent'
 import { validateSshTarget } from '../app/Desktop/ssh-tunnel'
-import { ensureWebWsServer } from '../routes/api'
+import { ensureWebWsServer, isCrossSiteRequest, proxyToDenAgent } from '../routes/api'
 
 describe('Den security hardening', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'den-sec-test-'))
@@ -54,5 +54,42 @@ describe('Den security hardening', () => {
 
     const wrongTok = await fetch(`${httpBase}/ws/events?token=${'0'.repeat(64)}`)
     expect(wrongTok.status).toBe(401)
+  })
+
+  it('blocks cross-site localhost CSRF requests while permitting same-origin and native callers', async () => {
+    const evilFetch = new Request('http://127.0.0.1:3000/api/terminal/sessions/1/input', {
+      method: 'POST',
+      headers: { 'Origin': 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' },
+    })
+    expect(isCrossSiteRequest(evilFetch)).toBe(true)
+    const blockedRes = await proxyToDenAgent(evilFetch)
+    expect(blockedRes.status).toBe(403)
+
+    const nullOrigin = new Request('http://127.0.0.1:3000/api/terminal/sessions', {
+      method: 'POST',
+      headers: { Origin: 'null' },
+    })
+    expect(isCrossSiteRequest(nullOrigin)).toBe(true)
+
+    const sameOrigin = new Request('http://127.0.0.1:3000/api/terminal/sessions', {
+      method: 'POST',
+      headers: { 'Origin': 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin' },
+    })
+    expect(isCrossSiteRequest(sameOrigin)).toBe(false)
+
+    const loopbackAlias = new Request('http://127.0.0.1:3000/api/terminal/sessions', {
+      method: 'POST',
+      headers: { Origin: 'http://localhost:3000' },
+    })
+    expect(isCrossSiteRequest(loopbackAlias)).toBe(false)
+
+    const lanClient = new Request('http://192.168.1.42:3000/api/terminal/sessions', {
+      method: 'POST',
+      headers: { Origin: 'http://192.168.1.42:3000' },
+    })
+    expect(isCrossSiteRequest(lanClient)).toBe(false)
+
+    const nativeClient = new Request('http://127.0.0.1:47921/api/terminal/sessions', { method: 'POST' })
+    expect(isCrossSiteRequest(nativeClient)).toBe(false)
   })
 })

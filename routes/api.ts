@@ -21,6 +21,36 @@ function tokensMatch(a: string, b: string): boolean {
   }
 }
 
+/**
+ * Guard the Web companion HTTP endpoints against cross-site localhost attacks
+ * (e.g. `fetch('http://127.0.0.1:.../api/...', { method: 'POST', mode: 'no-cors' })`
+ * from an untrusted website). Allows same-origin browser, LAN/Tailscale same-host,
+ * and native non-browser callers.
+ */
+export function isCrossSiteRequest(request: Request): boolean {
+  const fetchSite = (request.headers.get('sec-fetch-site') || '').toLowerCase()
+  if (fetchSite === 'cross-site') return true
+
+  const origin = request.headers.get('origin')
+  if (!origin) return false
+  if (origin === 'null') return true
+
+  try {
+    const reqUrl = new URL(request.url)
+    const origUrl = new URL(origin)
+    if (origUrl.host === reqUrl.host) return false
+    // Allow loopback hostname equivalence (localhost <-> 127.0.0.1) on the same port
+    const isLoopback = (h: string) => h === 'localhost' || h === '127.0.0.1' || h === '[::1]'
+    if (isLoopback(origUrl.hostname) && isLoopback(reqUrl.hostname) && origUrl.port === reqUrl.port) {
+      return false
+    }
+    return true
+  }
+  catch {
+    return true
+  }
+}
+
 export function ensureWebWsServer(): { wsOrigin: string, wsToken: string } {
   if (webWsOrigin && webWsToken) return { wsOrigin: webWsOrigin, wsToken: webWsToken }
   webWsToken = randomBytes(32).toString('hex')
@@ -49,7 +79,13 @@ export function ensureWebWsServer(): { wsOrigin: string, wsToken: string } {
   return { wsOrigin: webWsOrigin, wsToken: webWsToken }
 }
 
-async function proxyToDenAgent(request: Request): Promise<Response> {
+export async function proxyToDenAgent(request: Request): Promise<Response> {
+  if (isCrossSiteRequest(request)) {
+    return new Response(JSON.stringify({ error: 'Cross-site requests to Den companion API are forbidden' }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    })
+  }
   const url = new URL(request.url)
   if (url.pathname === '/api/desktop/status' || url.pathname === '/api/terminal/health') {
     const ws = ensureWebWsServer()
