@@ -1,0 +1,48 @@
+<script client>
+import type { DenThemeColors } from '../den/appearance'
+import type { DenSharedActions } from '../den/den-client'
+import { DEN_SHORTCUT_GROUPS } from '../den/den-client'
+
+const open = useReactiveProp<boolean>('open', false)
+const theme = useReactiveProp<Partial<DenThemeColors>>('theme', {})
+const actions = useReactiveProp<Partial<DenSharedActions>>('actions', {})
+</script>
+
+<View
+  :if="open()"
+  class="flex absolute inset-0 z-50 items-center justify-center p-4"
+  :style="{ backgroundColor: 'rgba(0,0,0,0.52)' }"
+  testID="den-shortcuts-modal"
+>
+  <View
+    class="flex overflow-hidden flex-col gap-4 p-5 max-w-[560px] w-full rounded-xl"
+    :style="{ backgroundColor: theme()?.surfaceBg || '#201a17', borderWidth: '1px', borderColor: theme()?.border || 'rgba(255,255,255,0.12)' }"
+  >
+    <View class="flex flex-row items-center justify-between">
+      <View class="flex flex-col gap-0.5">
+        <Text class="font-semibold text-[15px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="'Keyboard Shortcuts'" />
+        <Text class="text-[11px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'Every command is also available via ⌘K Command Palette.'" />
+      </View>
+      <Pressable class="px-2 py-1 rounded" @click="actions()?.closeShortcuts?.()">
+        <Text class="text-[12px]" :style="{ color: theme()?.textSecondary || '#a89f96' }" :text="'✕'" />
+      </Pressable>
+    </View>
+
+    <ScrollView class="max-h-[420px]">
+      <View class="flex flex-col gap-4">
+        <View :for="group in DEN_SHORTCUT_GROUPS" :key="group.title" class="flex flex-col gap-1.5">
+          <Text class="font-semibold text-[10px] tracking-wider uppercase" :style="{ color: theme()?.accent || '#ff8c4c' }" :text="group.title" />
+          <View
+            :for="item in group.items"
+            :key="item.keys"
+            class="flex flex-row items-center justify-between px-2.5 py-1.5 rounded-lg"
+            :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.04)' }"
+          >
+            <Text class="text-[12px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="item.label" />
+            <Text class="px-2 py-0.5 font-mono text-[10px] rounded" :style="{ backgroundColor: theme()?.surfaceBg || 'rgba(255,255,255,0.08)', color: theme()?.text || '#f5efe8' }" :text="item.keys" />
+          </View>
+        </View>
+      </View>
+    </ScrollView>
+  </View>
+</View>

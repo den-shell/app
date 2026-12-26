@@ -11,6 +11,7 @@ const actions = useReactiveProp<Partial<DenSharedActions>>('actions', {})
 
 const query = state<string>('')
 const inputDraft = state<string>('')
+const selectedIndex = state<number>(0)
 
 const visible = derived<boolean>(() => Boolean(open()) || Boolean(pendingPrompt()))
 const filteredCommands = derived<DenCommandItem[]>(() => filterCommands(commands() ?? [], query()).slice(0, 14))
@@ -32,9 +33,49 @@ function extractValue(ev: unknown): string {
   return String(obj?.target?.value ?? obj?.value ?? '')
 }
 
+function onQueryInput(ev: unknown): void {
+  query.set(extractValue(ev))
+  selectedIndex.set(0)
+}
+
+function onPaletteKeyDown(ev: unknown): void {
+  const e = ev as { key?: string, preventDefault?: () => void } | null
+  if (!e?.key) return
+  if (e.key === 'Escape') {
+    e.preventDefault?.()
+    closeAll()
+    return
+  }
+  const prompt = pendingPrompt()
+  if (prompt?.kind === 'input') {
+    if (e.key === 'Enter') {
+      e.preventDefault?.()
+      submitInputPrompt()
+    }
+    return
+  }
+  const list = prompt?.kind === 'pick' ? filteredPickItems() : filteredCommands()
+  if (!list.length) return
+  if (e.key === 'ArrowDown') {
+    e.preventDefault?.()
+    selectedIndex.set((selectedIndex() + 1) % list.length)
+  }
+  else if (e.key === 'ArrowUp') {
+    e.preventDefault?.()
+    selectedIndex.set((selectedIndex() - 1 + list.length) % list.length)
+  }
+  else if (e.key === 'Enter') {
+    e.preventDefault?.()
+    const idx = Math.max(0, Math.min(list.length - 1, selectedIndex()))
+    if (prompt?.kind === 'pick') choosePickItem(filteredPickItems()[idx]!)
+    else executeCommand(filteredCommands()[idx]!)
+  }
+}
+
 function closeAll(): void {
   query.set('')
   inputDraft.set('')
+  selectedIndex.set(0)
   if (pendingPrompt()) {
     void actions()?.replyPrompt?.({ cancelled: true })
   }
@@ -84,6 +125,7 @@ function choosePickItem(item: { id: string, label: string }): void {
         :placeholder="pendingPrompt()?.placeholder || 'Enter value…'"
         :value="inputDraft()"
         @input="inputDraft.set(extractValue($event))"
+        @keydown="onPaletteKeyDown($event)"
         testID="den-ui-input-field"
       />
       <View class="flex flex-row gap-2 justify-end">
@@ -103,7 +145,8 @@ function choosePickItem(item: { id: string, label: string }): void {
           :style="{ color: theme()?.text || '#f5efe8' }"
           :placeholder="pendingPrompt()?.title || 'Select an option…'"
           :value="query()"
-          @input="query.set(extractValue($event))"
+          @input="onQueryInput($event)"
+          @keydown="onPaletteKeyDown($event)"
           testID="den-ui-pick-filter"
         />
         <Pressable class="px-2 py-1 rounded" @click="closeAll()">
@@ -112,9 +155,10 @@ function choosePickItem(item: { id: string, label: string }): void {
       </View>
       <ScrollView class="p-2 max-h-[320px]">
         <Pressable
-          :for="item in filteredPickItems()"
+          :for="(item, idx) in filteredPickItems()"
           :key="item.id"
           class="flex flex-row items-center justify-between px-3 py-2 rounded-lg"
+          :style="{ backgroundColor: idx === selectedIndex() ? (theme()?.accentContainer || 'rgba(242,92,25,0.18)') : 'transparent' }"
           @click="choosePickItem(item)"
         >
           <Text class="font-medium text-[12px]" :style="{ color: theme()?.text || '#f5efe8' }" :text="item.label" />
@@ -130,7 +174,8 @@ function choosePickItem(item: { id: string, label: string }): void {
           :style="{ color: theme()?.text || '#f5efe8' }"
           placeholder="Type a command, session, host, or snippet…"
           :value="query()"
-          @input="query.set(extractValue($event))"
+          @input="onQueryInput($event)"
+          @keydown="onPaletteKeyDown($event)"
           testID="den-palette-input"
         />
         <Pressable class="px-2 py-1 rounded" @click="closeAll()">
@@ -139,9 +184,10 @@ function choosePickItem(item: { id: string, label: string }): void {
       </View>
       <ScrollView class="p-2 max-h-[360px]">
         <Pressable
-          :for="cmd in filteredCommands()"
+          :for="(cmd, idx) in filteredCommands()"
           :key="cmd.id"
           class="flex flex-row items-center justify-between px-3 py-2 rounded-lg"
+          :style="{ backgroundColor: idx === selectedIndex() ? (theme()?.accentContainer || 'rgba(242,92,25,0.18)') : 'transparent' }"
           @click="executeCommand(cmd)"
         >
           <View class="flex flex-1 flex-col gap-0.5 min-w-0">

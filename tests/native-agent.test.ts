@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { createDenNativeAgent } from '../app/Desktop/NativeAgent'
 import { resolveDendBinary } from '../app/Desktop/dend-manager'
+import { applyRunsFrameDetailed, createInitialTerminalFrameState, rowPlainText } from '../resources/den/web-terminal-canvas'
 
 const dendBin = resolveDendBinary()
 
@@ -86,7 +87,8 @@ describe('Den NativeAgent integration', () => {
     const { session } = await createRes.json() as { session: { id: string, name: string } }
     expect(session.id).toBeTruthy()
 
-    // Connect direct data-plane WebSocket requesting `format: "runs"`
+    // Wait briefly for the shell printf to land, then attach via direct data-plane WebSocket (`format=runs`)
+    await Bun.sleep(150)
     const snapshot = await new Promise<Record<string, any>>((resolve, reject) => {
       const ws = new WebSocket(`ws://127.0.0.1:${server!.port}/ws/terminal/${encodeURIComponent(session.id)}?format=runs&diff=1`)
       const timer = setTimeout(() => { ws.close(); reject(new Error('WS runs snapshot timeout')) }, 4000)
@@ -102,7 +104,40 @@ describe('Den NativeAgent integration', () => {
     })
 
     expect(Array.isArray(snapshot.lines)).toBe(true)
-    expect(typeof snapshot.cols).toBe('number')
+    expect(snapshot.session?.cols).toBe(80)
+    expect(snapshot.session?.rows).toBe(24)
+
+    // Prove end-to-end wire compatibility: feed live dend snapshot straight into Web Canvas decoder
+    const frameState = createInitialTerminalFrameState()
+    const applied = applyRunsFrameDetailed(frameState, snapshot)
+    expect(applied.changed).toBe(true)
+    expect(frameState.cols).toBe(80)
+    expect(frameState.rows).toBe(24)
+    const renderedText = frameState.viewportRows.map(r => rowPlainText(r)).join('\n')
+    expect(renderedText).toContain('DEN_LIVE_OK')
+
+    // Verify live rename, pin, search, scrollback, export (with sanitized header), and kill
+    const renameRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'alpha-renamed' }),
+    })
+    expect(renameRes.status).toBe(200)
+
+    const pinRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: true }),
+    })
+    expect(pinRes.status).toBe(200)
+
+    const searchRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}/search?q=DEN_LIVE_OK`)
+    expect(searchRes.status).toBe(200)
+
+    const exportRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}/export`)
+    expect(exportRes.status).toBe(200)
+    expect(exportRes.headers.get('content-disposition')).toContain('attachment; filename="den-')
+    expect(await exportRes.text()).toContain('DEN_LIVE_OK')
 
     const killRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}?force=1`, { method: 'DELETE' })
     expect(killRes.status).toBe(200)

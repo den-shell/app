@@ -53,12 +53,15 @@ const prefs = state<DenPreferences>({
 })
 const hosts = state<DenHostStatus[]>([])
 const pairInfo = state<DenPairInfo | null>(null)
+const snippets = state<string[]>([])
+const snippetDraft = state<string>('')
 const paletteFilter = state<'all' | 'light' | 'dark'>('all')
 
 const settingsTabs: Array<{ id: string, label: string }> = [
   { id: 'general', label: 'General' },
   { id: 'themes', label: 'Themes (41)' },
   { id: 'interface', label: 'Interface' },
+  { id: 'snippets', label: 'Snippets' },
   { id: 'hosts', label: 'Hosts & Pairing' },
 ]
 const cursorOptions: Array<'block' | 'bar' | 'underline'> = ['block', 'bar', 'underline']
@@ -119,6 +122,28 @@ function toggleCompact(): void {
   notifyOtherWindows({ type: 'den:compact', value: next })
 }
 
+function extractDraft(ev: unknown): string {
+  const obj = ev as { target?: { value?: string }, value?: string } | null
+  return String(obj?.target?.value ?? obj?.value ?? '')
+}
+
+async function addSnippet(): Promise<void> {
+  const cmd = snippetDraft().trim()
+  if (!cmd) return
+  const next = [...snippets(), cmd]
+  snippetDraft.set('')
+  snippets.set(next)
+  await denApi.saveSnippets(next).catch(() => {})
+  notifyOtherWindows({ type: 'den:snippets', snippets: next })
+}
+
+async function removeSnippet(idx: number): Promise<void> {
+  const next = snippets().filter((_, i) => i !== idx)
+  snippets.set(next)
+  await denApi.saveSnippets(next).catch(() => {})
+  notifyOtherWindows({ type: 'den:snippets', snippets: next })
+}
+
 let stopScheme = () => {}
 let stopMsg = () => {}
 
@@ -131,14 +156,16 @@ onMount(async () => {
     if (msg.type === 'den:settings-pane' && typeof msg.pane === 'string') activePane.set(msg.pane)
   })
   try {
-    const [prefRes, hostRes, pairRes] = await Promise.all([
+    const [prefRes, hostRes, pairRes, snipRes] = await Promise.all([
       denApi.getPreferences(),
       denApi.listHosts(),
       denApi.getPairInfo(),
+      denApi.getSnippets(),
     ])
     if (prefRes?.preferences) prefs.set(prefRes.preferences)
     if (hostRes?.hosts) hosts.set(hostRes.hosts)
     if (pairRes) pairInfo.set(pairRes)
+    if (Array.isArray(snipRes?.snippets)) snippets.set(snipRes.snippets)
   }
   catch {}
 })
@@ -355,6 +382,42 @@ onDestroy(() => {
             </Pressable>
           </View>
         </View>
+      </View>
+    </View>
+
+    <View :if="activePane() === 'snippets'" class="flex flex-col gap-4 max-w-[600px]">
+      <View class="flex flex-col gap-0.5">
+        <Text class="font-semibold text-[18px]" :style="{ color: theme().text }" :text="'Command Snippets'" />
+        <Text class="text-[11px]" :style="{ color: theme().textSecondary }" :text="'Reusable shell commands searchable in ⌘K Command Palette.'" />
+      </View>
+
+      <View class="flex flex-row gap-2">
+        <TextInput
+          class="flex-1 px-3 py-2 font-mono text-[12px] rounded-lg"
+          :style="{ backgroundColor: theme().mutedBg, color: theme().text }"
+          placeholder="Add command snippet (e.g. git log --oneline -n 15)"
+          :value="snippetDraft()"
+          @input="snippetDraft.set(extractDraft($event))"
+          testID="settings-snippet-input"
+        />
+        <Pressable class="px-4 py-2 rounded-lg" :style="{ backgroundColor: theme().accentSolid }" @click="addSnippet()">
+          <Text class="font-medium text-[12px] text-white" :text="'Add'" />
+        </Pressable>
+      </View>
+
+      <View class="flex flex-col gap-1.5 p-3 rounded-xl" :style="{ backgroundColor: theme().surfaceBg, borderWidth: '1px', borderColor: theme().border }">
+        <View
+          :for="(cmd, idx) in snippets()"
+          :key="idx + '-' + cmd"
+          class="flex flex-row items-center justify-between px-2.5 py-1.5 rounded-lg"
+          :style="{ backgroundColor: theme().mutedBg }"
+        >
+          <Text class="flex-1 font-mono text-[12px] truncate" :style="{ color: theme().text }" :text="cmd" />
+          <Pressable class="px-2 py-0.5 rounded" @click="removeSnippet(idx)">
+            <Text class="text-[10px]" style="color: #ef4444" :text="'Remove'" />
+          </Pressable>
+        </View>
+        <Text :if="snippets().length === 0" class="py-3 text-[11px] text-center" :style="{ color: theme().textSecondary }" :text="'No snippets saved yet.'" />
       </View>
     </View>
 

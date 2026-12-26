@@ -12,6 +12,7 @@ import { hostname, networkInterfaces } from 'node:os'
 import { basename, join } from 'node:path'
 import { ensureLocalDendRunning, resolveDefaultShell, resolveDendBinary } from './dend-manager'
 import { defaultDenDataDir, DenHostStore } from './host-store'
+import { encodeQrMatrix, renderQrSvg } from './qr'
 import { discoverSshConfigHosts, SshTunnelManager, validateSshTarget } from './ssh-tunnel'
 
 export interface DenNativeAgentOptions {
@@ -79,51 +80,8 @@ function detectTailscaleIp(): string | null {
   return null
 }
 
-/** Deterministic 21x21 visual pairing matrix + SVG used identically across macOS, iOS, and Web. */
-function buildPairingMatrix(payload: string): number[][] {
-  const size = 21
-  let h = 2166136261
-  for (let i = 0; i < payload.length; i++) {
-    h ^= payload.charCodeAt(i)
-    h = Math.imul(h, 16777619)
-  }
-  const isFinder = (r: number, c: number) =>
-    (r < 7 && c < 7) || (r < 7 && c >= size - 7) || (r >= size - 7 && c < 7)
-  const finderFill = (r: number, c: number) => {
-    const lr = r >= size - 7 ? r - (size - 7) : r
-    const lc = c >= size - 7 ? c - (size - 7) : c
-    return lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4)
-  }
-  const matrix: number[][] = []
-  for (let r = 0; r < size; r++) {
-    const row: number[] = []
-    for (let c = 0; c < size; c++) {
-      let on = false
-      if (isFinder(r, c)) {
-        on = finderFill(r, c)
-      }
-      else {
-        h ^= (r * 31 + c * 17)
-        h = Math.imul(h, 16777619)
-        on = ((h >>> 0) & 3) !== 0
-      }
-      row.push(on ? 1 : 0)
-    }
-    matrix.push(row)
-  }
-  return matrix
-}
-
-function buildPairingBadgeSvg(matrix: number[][]): string {
-  const size = matrix.length
-  const rects: string[] = []
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      if (matrix[r]?.[c]) rects.push(`<rect x="${c + 2}" y="${r + 2}" width="1" height="1" rx="0.18"/>`)
-    }
-  }
-  const dim = size + 4
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="180" height="180" fill="#1a120d"><rect width="${dim}" height="${dim}" rx="2" fill="#fbf9f6"/>${rects.join('')}</svg>`
+function sanitizeFilenamePart(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'session'
 }
 
 export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
@@ -208,12 +166,32 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
   }
 
   const eventClients = new Set<ServerWebSocket<DenWsData>>()
+  const hostEventSubs = new Map<string, () => void>()
 
   function broadcastControlEvent(payload: Record<string, unknown>): void {
     const encoded = JSON.stringify(payload)
     for (const ws of eventClients) {
       try { ws.send(encoded) } catch {}
     }
+  }
+
+  async function ensureHostEventStream(hostId: string): Promise<void> {
+    if (hostEventSubs.has(hostId)) return
+    const bridge = await resolveBridge(hostId)
+    const sub = await bridge.subscribeEvents({
+      onEvent: (event) => {
+        broadcastControlEvent({ ...event, hostId })
+      },
+      onClose: () => {
+        hostEventSubs.delete(hostId)
+      },
+    })
+    hostEventSubs.set(hostId, () => sub.close())
+  }
+
+  async function ensureAllHostEventStreams(): Promise<void> {
+    const ids = pool.listHostConfigs().map(h => h.id)
+    await Promise.all(ids.map(id => ensureHostEventStream(id).catch(() => {})))
   }
 
   async function attachTerminalSocket(
@@ -255,13 +233,7 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
       if (ws.data.kind === 'events') {
         eventClients.add(ws)
         try {
-          const bridge = await resolveBridge('local')
-          const sub = await bridge.subscribeEvents({
-            onEvent: (event) => {
-              try { ws.send(JSON.stringify({ ...event, hostId: 'local' })) } catch {}
-            },
-          })
-          ws.data.detachEvents = () => sub.close()
+          await ensureAllHostEventStreams()
           const [sessions, hosts] = await Promise.all([pool.listAllSessions(), pool.getStatuses()])
           ws.send(JSON.stringify({ type: 'init', sessions, hosts }))
         }
@@ -434,7 +406,11 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
         if (typeof body.token === 'string' && body.token.trim()) {
           hostTokens.set(saved.id, body.token.trim())
         }
-        try { await resolveBridge(saved.id) } catch {}
+        try {
+          await resolveBridge(saved.id)
+          if (eventClients.size > 0) await ensureHostEventStream(saved.id)
+        }
+        catch {}
         const statuses = await pool.getStatuses()
         broadcastControlEvent({ type: 'hosts', hosts: statuses })
         return json({ host: saved, hosts: statuses }, 201)
@@ -442,6 +418,8 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
       const hostDel = /^\/api\/hosts\/([^/]+)$/.exec(pathname)
       if (hostDel && request.method === 'DELETE') {
         const id = decodeURIComponent(hostDel[1]!)
+        hostEventSubs.get(id)?.()
+        hostEventSubs.delete(id)
         tunnels.stopTunnel(id)
         pool.removeHost(id)
         hostTokens.delete(id)
@@ -568,11 +546,23 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
           return json(await bridge.getScrollback(sid, { offset, limit }))
         }
         if (sub === 'export' && request.method === 'GET') {
-          const snap = await bridge.snapshot(sid, { format: 'plain', unwrap: true })
-          return new Response(snap.content, {
+          const [sb, snap] = await Promise.all([
+            bridge.getScrollback(sid, { offset: 0, limit: 5000 }).catch(() => ({ lines: [] as unknown[] })),
+            bridge.snapshot(sid, { format: 'plain', unwrap: true }),
+          ])
+          const sbLines = Array.isArray((sb as { lines?: unknown[] })?.lines)
+            ? (sb as { lines: Array<string | { r?: Array<[string]> }> }).lines.map((row) => {
+                if (typeof row === 'string') return row
+                if (row && Array.isArray(row.r)) return row.r.map(tuple => String(tuple[0] ?? '')).join('')
+                return ''
+              })
+            : []
+          const combined = sbLines.length > 0 ? `${sbLines.join('\n')}\n${snap.content}` : snap.content
+          const safeSid = sanitizeFilenamePart(sid)
+          return new Response(combined, {
             headers: {
               'Content-Type': 'text/plain; charset=utf-8',
-              'Content-Disposition': `attachment; filename="den-${sid}.txt"`,
+              'Content-Disposition': `attachment; filename="den-${safeSid}.txt"`,
             },
           })
         }
@@ -681,7 +671,7 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
         const webUrl = `http://${lanIp}:${port}`
         const tailscaleUrl = tailscaleIp ? `http://${tailscaleIp}:${port}` : null
         const deepLink = `den://pair?host=${encodeURIComponent(tailscaleIp || lanIp)}&port=7878&name=${encodeURIComponent(hostname().replace(/\.local$/, ''))}`
-        const qrMatrix = buildPairingMatrix(deepLink)
+        const qrMatrix = encodeQrMatrix(deepLink)
         return json({
           host: hostname().replace(/\.local$/, ''),
           lanIp,
@@ -690,7 +680,7 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
           deepLink,
           mdnsService: '_den._tcp',
           qrMatrix,
-          qrSvg: buildPairingBadgeSvg(qrMatrix),
+          qrSvg: renderQrSvg(qrMatrix),
         })
       }
 
@@ -710,6 +700,10 @@ export function createDenNativeAgent(options: DenNativeAgentOptions = {}) {
     store,
     tunnels,
     dispose() {
+      for (const stop of hostEventSubs.values()) {
+        try { stop() } catch {}
+      }
+      hostEventSubs.clear()
       for (const ws of eventClients) {
         try { ws.close() } catch {}
       }

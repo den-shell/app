@@ -23,12 +23,13 @@ describe('Den Web companion end-to-end smoke test', () => {
     rmSync(dataDir, { recursive: true, force: true })
   })
 
-  it('serves /api/pair with 21x21 qrMatrix, /api/hosts, and streams /ws/events init frame', async () => {
+  it('serves /api/pair with ISO QR matrix, /api/hosts, and streams /ws/events init frame', async () => {
     const base = `http://127.0.0.1:${server.port}`
     const pair = await (await fetch(`${base}/api/pair`)).json() as { deepLink: string, qrMatrix: number[][], qrSvg: string }
     expect(pair.deepLink.startsWith('den://pair?')).toBe(true)
-    expect(pair.qrMatrix).toHaveLength(21)
-    expect(pair.qrMatrix[0]).toHaveLength(21)
+    expect(pair.qrMatrix.length).toBeGreaterThanOrEqual(21)
+    expect((pair.qrMatrix.length - 17) % 4).toBe(0)
+    expect(pair.qrMatrix[0]).toHaveLength(pair.qrMatrix.length)
     expect(pair.qrMatrix[0]?.[0]).toBe(1) // Top-left finder corner
     expect(pair.qrSvg).toContain('<svg')
 

@@ -41,15 +41,15 @@ function copy(label: string, text?: string | null): void {
     <View :if="pairInfo()" class="flex flex-col gap-3">
       <View
         :if="(pairInfo()?.qrMatrix ?? []).length > 0"
-        class="self-center p-2.5 rounded-xl"
+        class="self-center p-3 rounded-xl"
         style="background-color: #fbf9f6"
         testID="den-pair-qr"
       >
-        <View :for="row in (pairInfo()?.qrMatrix ?? [])" :key="String(row)" class="flex flex-row">
+        <View :for="(row, rIdx) in (pairInfo()?.qrMatrix ?? [])" :key="rIdx" class="flex flex-row">
           <View
-            :for="cell in row"
-            :key="String(cell)"
-            class="h-[6px] w-[6px]"
+            :for="(cell, cIdx) in row"
+            :key="cIdx"
+            class="h-[5px] w-[5px]"
             :style="{ backgroundColor: cell ? '#1a120d' : '#fbf9f6' }"
           />
         </View>

@@ -4,13 +4,17 @@
  *
  * Implements the exact same `dend` `libghostty-vt` `format: "runs"` + `patch` + lazy
  * `scrollback` + `meta` wire protocol as native `CraftMacTerminalView`, with:
+ * - Incremental dirty-row partial redraws (~90% less canvas work during typing/blinking)
  * - Compact tuple run parsing (`[text, fg, bg, flags, url?]`) + fallback object parsing
  * - ANSI 0..15 live theme remapping (41 Rex palettes), 256-color, and 24-bit `#RRGGBB`
- * - Custom crisp vector box-drawing & block-element rendering (`U+2500..U+259F`)
+ * - Custom crisp vector light, heavy, double-line box-drawing & fractional block glyphs (`U+2500..U+259F`)
  * - Wide-character (`flags & 64`) column advancement & cursor alignment
- * - Bounded 4,000-row chunked lazy scrollback cache + subtle scrollbar thumb
+ * - Bounded 4,000-row chunked lazy scrollback cache + scrollbar thumb + `den:scroll-state` pill events
+ * - Active search match highlighting & auto-scroll (`data-active-match-line`)
  * - Drag selection, double-click word select, triple-click line select, `⌘C` copy
- * - OSC 8 hyperlink hover underline + Cmd/Ctrl+click open
+ * - OSC 8 hyperlink + plain-text `https?://` auto-link hover & Cmd/Ctrl+click open
+ * - macOS muscle-memory editing (`⌥←/→` word jump, `⌘←/→` line bounds, `⌘⌫` kill line, `⌥⌫` kill word, `F1–F12`, `⇧Tab`)
+ * - Cursor-synced hidden `<textarea>` IME proxy (CJK, dead-key accents, emoji picker)
  * - Mouse tracking forwarding (`op: "mouse"`) for alt-screen TUIs (`vim`, `htop`, `tmux`)
  * - Drag-and-drop file upload (`/api/upload`) & multiline paste safety guard
  */
@@ -47,6 +51,12 @@ export interface TerminalFrameState {
   lastSeq: number
 }
 
+export interface FrameApplyResult {
+  changed: boolean
+  fullRedraw: boolean
+  dirtyRows: number[]
+}
+
 export interface SelectionRange {
   startRow: number
   startCol: number
@@ -64,6 +74,7 @@ const FLAG_WIDE = 64
 
 const SCROLLBACK_CHUNK = 120
 const MAX_SCROLLBACK_CACHE = 4000
+const URL_REGEX = /https?:\/\/[^\s"'<>)\]}]+/g
 
 const DEFAULT_PALETTE: DenTerminalPalette = {
   background: '#171311',
@@ -77,6 +88,21 @@ const DEFAULT_PALETTE: DenTerminalPalette = {
     '#635850', '#ff7b72', '#7ee787', '#f2cc60',
     '#79c0ff', '#d2a8ff', '#56d4dd', '#ffffff',
   ],
+}
+
+const FUNCTION_KEY_SEQS: Readonly<Record<string, string>> = {
+  F1: '\x1BOP',
+  F2: '\x1BOQ',
+  F3: '\x1BOR',
+  F4: '\x1BOS',
+  F5: '\x1B[15~',
+  F6: '\x1B[17~',
+  F7: '\x1B[18~',
+  F8: '\x1B[19~',
+  F9: '\x1B[20~',
+  F10: '\x1B[21~',
+  F11: '\x1B[23~',
+  F12: '\x1B[24~',
 }
 
 export function createInitialTerminalFrameState(): TerminalFrameState {
@@ -97,6 +123,21 @@ export function createInitialTerminalFrameState(): TerminalFrameState {
     bracketedPaste: false,
     lastSeq: 0,
   }
+}
+
+/** Detect an HTTP(S) URL spanning a column inside plain row text (auto-link fallback when OSC 8 isn't emitted). */
+export function findUrlAtColumn(plain: string, col: number): string | null {
+  if (!plain || col < 0 || col >= plain.length) return null
+  URL_REGEX.lastIndex = 0
+  let match = URL_REGEX.exec(plain)
+  while (match) {
+    const start = match.index
+    const cleaned = match[0].replace(/[.,;:!?]+$/, '')
+    const end = start + cleaned.length
+    if (col >= start && col < end) return cleaned
+    match = URL_REGEX.exec(plain)
+  }
+  return null
 }
 
 /** Parse a `dend` `format: "runs"` row (`{ r: [[text, fg, bg, flags, url?]], w }` or plain string). */
@@ -135,8 +176,10 @@ export function parseRunsRow(raw: unknown): ParsedRow {
   return { wrapped, runs }
 }
 
-function applySessionMeta(state: TerminalFrameState, sess: Record<string, any> | undefined): void {
-  if (!sess || typeof sess !== 'object') return
+function applySessionMeta(state: TerminalFrameState, sess: Record<string, any> | undefined): { cursorMoved: boolean, prevCursorY: number } {
+  const prevCursorY = state.cursorY
+  const prevCursorX = state.cursorX
+  if (!sess || typeof sess !== 'object') return { cursorMoved: false, prevCursorY }
   if (typeof sess.cols === 'number' && sess.cols > 0) state.cols = sess.cols
   if (typeof sess.rows === 'number' && sess.rows > 0) state.rows = sess.rows
   const cur = sess.cursor as Record<string, any> | undefined
@@ -157,10 +200,11 @@ function applySessionMeta(state: TerminalFrameState, sess: Record<string, any> |
     state.scrollbackRowCount = Math.max(0, sess.scrollback_rows)
     if (state.scrollOffsetRows > state.scrollbackRowCount) state.scrollOffsetRows = state.scrollbackRowCount
   }
+  return { cursorMoved: state.cursorX !== prevCursorX || state.cursorY !== prevCursorY, prevCursorY }
 }
 
-/** Apply an incoming `dend` WebSocket message (`snapshot`, `patch`, `scrollback`, `meta`) to state. */
-export function applyRunsFrame(state: TerminalFrameState, msg: Record<string, any>): boolean {
+/** Apply an incoming `dend` WebSocket message and report exact dirty rows for partial redraw. */
+export function applyRunsFrameDetailed(state: TerminalFrameState, msg: Record<string, any>): FrameApplyResult {
   const type = String(msg.type || '')
   if (type === 'snapshot') {
     if (typeof msg.seq === 'number' && msg.seq > 0) state.lastSeq = msg.seq
@@ -171,27 +215,36 @@ export function applyRunsFrame(state: TerminalFrameState, msg: Record<string, an
       state.viewportRows = msg.content.split('\n').map(parseRunsRow)
     }
     applySessionMeta(state, msg.session as Record<string, any> | undefined)
-    return true
+    return { changed: true, fullRedraw: true, dirtyRows: [] }
   }
   if (type === 'patch') {
     if (typeof msg.seq === 'number' && msg.seq > 0) state.lastSeq = msg.seq
     const total = typeof msg.total === 'number' ? msg.total : 0
-    if (total > 0) {
+    let resized = false
+    if (total > 0 && total !== state.viewportRows.length) {
+      resized = true
       while (state.viewportRows.length < total) state.viewportRows.push({ wrapped: false, runs: [] })
       if (state.viewportRows.length > total) state.viewportRows.length = total
     }
+    const dirty = new Set<number>()
     if (Array.isArray(msg.patches)) {
       for (const item of msg.patches) {
         if (Array.isArray(item) && item.length >= 2 && typeof item[0] === 'number') {
           const idx = item[0]
           if (idx >= 0 && idx < state.viewportRows.length) {
             state.viewportRows[idx] = parseRunsRow(item[1])
+            dirty.add(idx)
           }
         }
       }
     }
-    applySessionMeta(state, msg.session as Record<string, any> | undefined)
-    return true
+    const { cursorMoved, prevCursorY } = applySessionMeta(state, msg.session as Record<string, any> | undefined)
+    if (cursorMoved) {
+      dirty.add(prevCursorY)
+      dirty.add(state.cursorY)
+    }
+    const fullRedraw = resized || state.scrollOffsetRows > 0
+    return { changed: true, fullRedraw, dirtyRows: [...dirty] }
   }
   if (type === 'scrollback') {
     const offset = typeof msg.offset === 'number' ? msg.offset : 0
@@ -209,13 +262,17 @@ export function applyRunsFrame(state: TerminalFrameState, msg: Record<string, an
     if (typeof msg.total_rows === 'number' && msg.total_rows > state.viewportRows.length) {
       state.scrollbackRowCount = Math.max(0, msg.total_rows - state.viewportRows.length)
     }
-    return true
+    return { changed: true, fullRedraw: true, dirtyRows: [] }
   }
   if (type === 'meta') {
-    applySessionMeta(state, msg.session as Record<string, any> | undefined)
-    return true
+    const { cursorMoved, prevCursorY } = applySessionMeta(state, msg.session as Record<string, any> | undefined)
+    return { changed: true, fullRedraw: !cursorMoved, dirtyRows: cursorMoved ? [prevCursorY, state.cursorY] : [] }
   }
-  return false
+  return { changed: false, fullRedraw: false, dirtyRows: [] }
+}
+
+export function applyRunsFrame(state: TerminalFrameState, msg: Record<string, any>): boolean {
+  return applyRunsFrameDetailed(state, msg).changed
 }
 
 export function runCellWidth(run: ParsedRun): number {
@@ -290,16 +347,17 @@ function parsePaletteAttr(raw: string | null): DenTerminalPalette {
   return DEFAULT_PALETTE
 }
 
-/** Draw crisp pixel-aligned vector box-drawing & block-element glyphs (`U+2500..U+259F`). */
+/** Draw crisp pixel-aligned vector light, heavy, double-line box-drawing & block-element glyphs (`U+2500..U+259F`). */
 function drawBoxOrBlockGlyph(ctx: CanvasRenderingContext2D, ch: string, x: number, y: number, w: number, h: number, fg: string): boolean {
   const code = ch.charCodeAt(0)
   if (code < 0x2500 || code > 0x259F) return false
   const mx = Math.round(x + w / 2) + 0.5
   const my = Math.round(y + h / 2) + 0.5
+  const d = 1.5
   ctx.save()
   ctx.strokeStyle = fg
   ctx.fillStyle = fg
-  ctx.lineWidth = 1.25
+  ctx.lineWidth = (code === 0x2501 || code === 0x2503 || code === 0x250F || code === 0x2513 || code === 0x2517 || code === 0x251B || code === 0x2523 || code === 0x252B || code === 0x2533 || code === 0x253B || code === 0x254B) ? 2.2 : 1.25
   ctx.lineCap = 'square'
 
   const line = (x1: number, y1: number, x2: number, y2: number) => {
@@ -309,23 +367,47 @@ function drawBoxOrBlockGlyph(ctx: CanvasRenderingContext2D, ch: string, x: numbe
     ctx.stroke()
   }
 
-  // Common light & rounded box-drawing characters used by TUI apps
+  // Fractional lower blocks U+2581..U+2588 (1/8..8/8 height — btop/sparklines)
+  if (code >= 0x2581 && code <= 0x2588) {
+    const frac = (code - 0x2580) / 8
+    const bh = h * frac
+    ctx.fillRect(x, y + (h - bh), w, bh)
+    ctx.restore()
+    return true
+  }
+  // Fractional left blocks U+2589..U+258F (7/8..1/8 width — progress meters)
+  if (code >= 0x2589 && code <= 0x258F) {
+    const frac = (0x2590 - code) / 8
+    ctx.fillRect(x, y, w * frac, h)
+    ctx.restore()
+    return true
+  }
+
   switch (code) {
     case 0x2500: case 0x2501: line(x, my, x + w, my); break
     case 0x2502: case 0x2503: line(mx, y, mx, y + h); break
-    case 0x250C: case 0x256D: line(mx, my, x + w, my); line(mx, my, mx, y + h); break
-    case 0x2510: case 0x256E: line(x, my, mx, my); line(mx, my, mx, y + h); break
-    case 0x2514: case 0x2570: line(mx, my, x + w, my); line(mx, y, mx, my); break
-    case 0x2518: case 0x256F: line(x, my, mx, my); line(mx, y, mx, my); break
-    case 0x251C: line(mx, y, mx, y + h); line(mx, my, x + w, my); break
-    case 0x2524: line(mx, y, mx, y + h); line(x, my, mx, my); break
-    case 0x252C: line(x, my, x + w, my); line(mx, my, mx, y + h); break
-    case 0x2534: line(x, my, x + w, my); line(mx, y, mx, my); break
-    case 0x253C: line(x, my, x + w, my); line(mx, y, mx, y + h); break
-    case 0x2588: ctx.fillRect(x, y, w, h); break
+    case 0x250C: case 0x250F: case 0x256D: line(mx, my, x + w, my); line(mx, my, mx, y + h); break
+    case 0x2510: case 0x2513: case 0x256E: line(x, my, mx, my); line(mx, my, mx, y + h); break
+    case 0x2514: case 0x2517: case 0x2570: line(mx, my, x + w, my); line(mx, y, mx, my); break
+    case 0x2518: case 0x251B: case 0x256F: line(x, my, mx, my); line(mx, y, mx, my); break
+    case 0x251C: case 0x2523: line(mx, y, mx, y + h); line(mx, my, x + w, my); break
+    case 0x2524: case 0x252B: line(mx, y, mx, y + h); line(x, my, mx, my); break
+    case 0x252C: case 0x2533: line(x, my, x + w, my); line(mx, my, mx, y + h); break
+    case 0x2534: case 0x253B: line(x, my, x + w, my); line(mx, y, mx, my); break
+    case 0x253C: case 0x254B: line(x, my, x + w, my); line(mx, y, mx, y + h); break
+    // Double-line box drawing (═ ║ ╔ ╗ ╚ ╝ ╠ ╣ ╦ ╩ ╬)
+    case 0x2550: line(x, my - d, x + w, my - d); line(x, my + d, x + w, my + d); break
+    case 0x2551: line(mx - d, y, mx - d, y + h); line(mx + d, y, mx + d, y + h); break
+    case 0x2554: line(mx - d, my - d, x + w, my - d); line(mx + d, my + d, x + w, my + d); line(mx - d, my - d, mx - d, y + h); line(mx + d, my + d, mx + d, y + h); break
+    case 0x2557: line(x, my - d, mx + d, my - d); line(x, my + d, mx - d, my + d); line(mx + d, my - d, mx + d, y + h); line(mx - d, my + d, mx - d, y + h); break
+    case 0x255A: line(mx - d, y, mx - d, my + d); line(mx + d, y, mx + d, my - d); line(mx - d, my + d, x + w, my + d); line(mx + d, my - d, x + w, my - d); break
+    case 0x255D: line(mx + d, y, mx + d, my + d); line(mx - d, y, mx - d, my - d); line(x, my + d, mx + d, my + d); line(x, my - d, mx - d, my - d); break
+    case 0x2560: line(mx - d, y, mx - d, y + h); line(mx + d, y, mx + d, my - d); line(mx + d, my + d, mx + d, y + h); line(mx + d, my - d, x + w, my - d); line(mx + d, my + d, x + w, my + d); break
+    case 0x2563: line(mx + d, y, mx + d, y + h); line(mx - d, y, mx - d, my - d); line(mx - d, my + d, mx - d, y + h); line(x, my - d, mx - d, my - d); line(x, my + d, mx - d, my + d); break
+    case 0x2566: line(x, my - d, x + w, my - d); line(x, my + d, mx - d, my + d); line(mx + d, my + d, x + w, my + d); line(mx - d, my + d, mx - d, y + h); line(mx + d, my + d, mx + d, y + h); break
+    case 0x2569: line(x, my + d, x + w, my + d); line(x, my - d, mx - d, my - d); line(mx + d, my - d, x + w, my - d); line(mx - d, y, mx - d, my - d); line(mx + d, y, mx + d, my - d); break
+    case 0x256C: line(x, my - d, mx - d, my - d); line(mx + d, my - d, x + w, my - d); line(x, my + d, mx - d, my + d); line(mx + d, my + d, x + w, my + d); line(mx - d, y, mx - d, my - d); line(mx + d, y, mx + d, my - d); line(mx - d, my + d, mx - d, y + h); line(mx + d, my + d, mx + d, y + h); break
     case 0x2580: ctx.fillRect(x, y, w, h / 2); break
-    case 0x2584: ctx.fillRect(x, y + h / 2, w, h / 2); break
-    case 0x258C: ctx.fillRect(x, y, w / 2, h); break
     case 0x2590: ctx.fillRect(x + w / 2, y, w / 2, h); break
     case 0x2591: ctx.globalAlpha = 0.25; ctx.fillRect(x, y, w, h); break
     case 0x2592: ctx.globalAlpha = 0.5; ctx.fillRect(x, y, w, h); break
@@ -359,9 +441,13 @@ class WebTerminalInstance {
   private fontFamily = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
   private optionAsMeta: 'left' | 'both' | 'none' = 'left'
   private searchQuery = ''
+  private activeMatchLine = 0
+  private lastScrollToBottomNonce = 0
   private palette: DenTerminalPalette = DEFAULT_PALETTE
 
   private state: TerminalFrameState = createInitialTerminalFrameState()
+  private dirtyRows = new Set<number>()
+  private needsFullRedraw = true
   private scrollbackFetching = new Set<number>()
   private selection: SelectionRange | null = null
   private selecting = false
@@ -407,7 +493,7 @@ class WebTerminalInstance {
         this.selecting = false
         if (this.selection && this.selection.startRow === this.selection.endRow && this.selection.startCol === this.selection.endCol) {
           this.selection = null
-          this.scheduleDraw()
+          this.markFullRedraw()
         }
       }
     }
@@ -416,15 +502,39 @@ class WebTerminalInstance {
     this.measureCell()
     this.bindEvents()
     this.connect()
-    this.scheduleDraw()
+    this.markFullRedraw()
     if (this.isActivePane) this.canvas.focus()
 
     this.blinkTimer = setInterval(() => {
-      if (this.focused && this.state.cursorVisible && this.state.cursorBlink) {
+      if (this.focused && this.state.cursorVisible && this.state.cursorBlink && this.state.scrollOffsetRows === 0) {
         this.cursorBlinkOn = !this.cursorBlinkOn
-        this.scheduleDraw()
+        this.markRowsDirty([this.state.cursorY])
       }
     }, 530)
+  }
+
+  private emitScrollState(): void {
+    this.host.dispatchEvent(new CustomEvent('den:scroll-state', {
+      bubbles: true,
+      detail: {
+        scrolledUp: this.state.scrollOffsetRows > 0,
+        offsetRows: this.state.scrollOffsetRows,
+        totalScrollback: this.state.scrollbackRowCount,
+      },
+    }))
+  }
+
+  private scrollToAbsoluteLine(absLine: number): void {
+    const s = this.state
+    const total = s.scrollbackRowCount + s.rows
+    if (absLine < 0 || absLine >= total) return
+    const targetTop = Math.max(0, Math.min(s.scrollbackRowCount, absLine - Math.floor(s.rows / 3)))
+    const nextOffset = Math.max(0, s.scrollbackRowCount - targetTop)
+    if (nextOffset !== s.scrollOffsetRows) {
+      s.scrollOffsetRows = nextOffset
+      this.emitScrollState()
+    }
+    this.markFullRedraw()
   }
 
   private readAttrs(): boolean {
@@ -435,12 +545,15 @@ class WebTerminalInstance {
     const nextFontFamily = this.host.getAttribute('data-font-family') || this.fontFamily
     const nextOpt = (this.host.getAttribute('data-option-as-meta') || 'left') as 'left' | 'both' | 'none'
     const nextSearch = this.host.getAttribute('data-search-query') || ''
+    const nextMatchLine = Number(this.host.getAttribute('data-active-match-line') || 0) || 0
+    const nextScrollBottom = Number(this.host.getAttribute('data-scroll-to-bottom') || 0) || 0
     const nextPalette = parsePaletteAttr(this.host.getAttribute('data-palette'))
     const nextActive = this.host.getAttribute('data-active') === '1'
 
     const endpointChanged = nextEndpoint !== this.endpoint || nextSessionId !== this.sessionId || nextHostId !== this.hostId
     const fontChanged = nextFontSize !== this.fontSize || nextFontFamily !== this.fontFamily
     const becameActive = nextActive && !this.isActivePane
+    const matchChanged = nextMatchLine !== this.activeMatchLine && nextMatchLine > 0
 
     this.endpoint = nextEndpoint
     this.sessionId = nextSessionId
@@ -449,9 +562,19 @@ class WebTerminalInstance {
     this.fontFamily = nextFontFamily
     this.optionAsMeta = nextOpt
     this.searchQuery = nextSearch
+    this.activeMatchLine = nextMatchLine
     this.palette = nextPalette
     this.isActivePane = nextActive
 
+    if (nextScrollBottom > this.lastScrollToBottomNonce) {
+      this.lastScrollToBottomNonce = nextScrollBottom
+      if (this.state.scrollOffsetRows !== 0) {
+        this.state.scrollOffsetRows = 0
+        this.emitScrollState()
+      }
+      this.markFullRedraw()
+    }
+    if (matchChanged) this.scrollToAbsoluteLine(nextMatchLine - 1)
     if (fontChanged) this.measureCell()
     if (becameActive) this.canvas.focus()
     return endpointChanged
@@ -482,7 +605,7 @@ class WebTerminalInstance {
       this.state.rows = nextRows
       this.sendJson({ op: 'resize', id: this.sessionId, hostId: this.hostId, cols: nextCols, rows: nextRows })
     }
-    this.scheduleDraw()
+    this.markFullRedraw()
   }
 
   private connect(): void {
@@ -492,8 +615,9 @@ class WebTerminalInstance {
     this.state = createInitialTerminalFrameState()
     this.scrollbackFetching.clear()
     this.selection = null
+    this.emitScrollState()
     if (!this.endpoint || !this.sessionId) {
-      this.scheduleDraw()
+      this.markFullRedraw()
       return
     }
     try {
@@ -514,7 +638,7 @@ class WebTerminalInstance {
           resize: true,
           ...(this.state.lastSeq > 0 ? { since_seq: this.state.lastSeq } : {}),
         }))
-        this.scheduleDraw()
+        this.markFullRedraw()
       }
       ws.onmessage = (ev) => {
         try {
@@ -522,9 +646,11 @@ class WebTerminalInstance {
           if (msg.type === 'scrollback' && typeof msg.offset === 'number') {
             this.scrollbackFetching.delete(msg.offset)
           }
-          if (applyRunsFrame(this.state, msg)) {
+          const applied = applyRunsFrameDetailed(this.state, msg)
+          if (applied.changed) {
             this.cursorBlinkOn = true
-            this.scheduleDraw()
+            if (applied.fullRedraw) this.markFullRedraw()
+            else this.markRowsDirty(applied.dirtyRows)
           }
         }
         catch {}
@@ -535,7 +661,7 @@ class WebTerminalInstance {
           this.connectionState = 'reconnecting'
           const delay = Math.min(8000, 400 * 2 ** Math.min(this.reconnectAttempt, 4))
           this.reconnectAttempt += 1
-          this.scheduleDraw()
+          this.markFullRedraw()
           this.reconnectTimer = setTimeout(() => this.connect(), delay)
         }
       }
@@ -582,7 +708,7 @@ class WebTerminalInstance {
       if (col >= x && col < end && run.url) return run.url
       x = end
     }
-    return null
+    return findUrlAtColumn(rowPlainText(line), col)
   }
 
   private bindEvents(): void {
@@ -592,7 +718,7 @@ class WebTerminalInstance {
     this.mo = new MutationObserver(() => {
       const changed = this.readAttrs()
       if (changed) this.connect()
-      else this.scheduleDraw()
+      else this.markFullRedraw()
     })
     this.mo.observe(this.host, { attributes: true })
 
@@ -601,14 +727,14 @@ class WebTerminalInstance {
       this.cursorBlinkOn = true
       this.sendJson({ op: 'focus', focused: true })
       this.imeInput.focus({ preventScroll: true })
-      this.scheduleDraw()
+      this.markRowsDirty([this.state.cursorY])
     })
     this.imeInput.addEventListener('focus', () => {
       if (!this.focused) {
         this.focused = true
         this.cursorBlinkOn = true
         this.sendJson({ op: 'focus', focused: true })
-        this.scheduleDraw()
+        this.markRowsDirty([this.state.cursorY])
       }
     })
     this.imeInput.addEventListener('blur', () => {
@@ -616,7 +742,7 @@ class WebTerminalInstance {
         this.focused = false
         this.composing = false
         this.sendJson({ op: 'focus', focused: false })
-        this.scheduleDraw()
+        this.markRowsDirty([this.state.cursorY])
       }
     })
     this.imeInput.addEventListener('compositionstart', () => { this.composing = true })
@@ -651,7 +777,7 @@ class WebTerminalInstance {
       if (document.activeElement !== this.imeInput) {
         this.focused = false
         this.sendJson({ op: 'focus', focused: false })
-        this.scheduleDraw()
+        this.markRowsDirty([this.state.cursorY])
       }
     })
 
@@ -678,25 +804,25 @@ class WebTerminalInstance {
         while (end < plain.length && /\S/.test(plain[end] || '')) end += 1
         this.selection = { startRow: row, startCol: start, endRow: row, endCol: end }
         this.selecting = false
-        this.scheduleDraw()
+        this.markFullRedraw()
         return
       }
       if (e.detail >= 3) {
         this.selection = { startRow: row, startCol: 0, endRow: row, endCol: this.state.cols }
         this.selecting = false
-        this.scheduleDraw()
+        this.markFullRedraw()
         return
       }
       this.selecting = true
       this.selection = { startRow: row, startCol: col, endRow: row, endCol: col }
-      this.scheduleDraw()
+      this.markFullRedraw()
     })
 
     this.canvas.addEventListener('mousemove', (e) => {
       if (this.selecting && this.selection) {
         const { row, col } = this.cellFromMouseEvent(e)
         this.selection = { ...this.selection, endRow: row, endCol: col }
-        this.scheduleDraw()
+        this.markFullRedraw()
         return
       }
       const link = (e.metaKey || e.ctrlKey) ? this.hitTestHyperlink(e) : null
@@ -707,7 +833,6 @@ class WebTerminalInstance {
     })
 
     window.addEventListener('mouseup', this.onWindowMouseUp)
-
     this.canvas.addEventListener('keydown', (e) => this.handleKeyDown(e))
     this.canvas.addEventListener('paste', (e) => {
       const text = e.clipboardData?.getData('text/plain')
@@ -731,7 +856,8 @@ class WebTerminalInstance {
       if (next !== this.state.scrollOffsetRows) {
         this.state.scrollOffsetRows = next
         this.selection = null
-        this.scheduleDraw()
+        this.emitScrollState()
+        this.markFullRedraw()
       }
     }, { passive: false })
 
@@ -740,15 +866,20 @@ class WebTerminalInstance {
       e.preventDefault()
       const files = Array.from(e.dataTransfer?.files ?? [])
       if (!files.length) return
+      const MAX_UPLOAD_BYTES = 16 * 1024 * 1024
       for (const file of files) {
+        if (file.size > MAX_UPLOAD_BYTES) continue
         const buf = await file.arrayBuffer()
-        let binary = ''
         const bytes = new Uint8Array(buf)
-        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!)
+        const chunks: string[] = []
+        const CHUNK = 0x8000
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+          chunks.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)))
+        }
         const res = await fetch('/api/upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ hostId: this.hostId, filename: file.name, base64: btoa(binary) }),
+          body: JSON.stringify({ hostId: this.hostId, filename: file.name, base64: btoa(chunks.join('')) }),
         })
         if (res.ok) {
           const data = await res.json() as { shellText?: string }
@@ -778,18 +909,46 @@ class WebTerminalInstance {
     if (e.metaKey && k === 'a') {
       e.preventDefault()
       this.selection = { startRow: 0, startCol: 0, endRow: this.state.rows - 1, endCol: this.state.cols }
-      this.scheduleDraw()
+      this.markFullRedraw()
       return
     }
-    if (e.metaKey && ['k', 't', 'd', 'w', 'n', 'f', '.', ',', 'c', 'v', 's', 'r', '1', '2', '3', '4', '5', '6', '7', '8', '9', '[', ']', '+', '-', '=', '0'].includes(k)) {
+    // macOS terminal muscle memory: Cmd+Left/Right (line start/end), Cmd+Backspace (kill line)
+    if (e.metaKey && !e.altKey && !e.shiftKey) {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); this.sendJson({ op: 'input', text: '\x01' }); return }
+      if (e.key === 'ArrowRight') { e.preventDefault(); this.sendJson({ op: 'input', text: '\x05' }); return }
+      if (e.key === 'Backspace') { e.preventDefault(); this.sendJson({ op: 'input', text: '\x15' }); return }
+    }
+    if (e.metaKey && ['k', 't', 'd', 'w', 'n', 'f', '.', ',', '/', '?', 'i', 'c', 'v', 's', 'r', '1', '2', '3', '4', '5', '6', '7', '8', '9', '[', ']', '+', '-', '=', '0'].includes(k)) {
+      return
+    }
+    if (e.metaKey && e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       return
     }
     e.preventDefault()
     if (this.state.scrollOffsetRows !== 0) {
       this.state.scrollOffsetRows = 0
-      this.scheduleDraw()
+      this.emitScrollState()
+      this.markFullRedraw()
     }
-    this.selection = null
+    if (this.selection) {
+      this.selection = null
+      this.markFullRedraw()
+    }
+
+    // macOS Option+Left/Right word jump & Option+Backspace kill word
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (e.key === 'ArrowLeft') { this.sendJson({ op: 'input', text: '\x1Bb' }); return }
+      if (e.key === 'ArrowRight') { this.sendJson({ op: 'input', text: '\x1Bf' }); return }
+      if (e.key === 'Backspace') { this.sendJson({ op: 'input', text: '\x17' }); return }
+    }
+    if (e.shiftKey && e.key === 'Tab') {
+      this.sendJson({ op: 'input', text: '\x1B[Z' })
+      return
+    }
+    if (FUNCTION_KEY_SEQS[e.key]) {
+      this.sendJson({ op: 'input', text: FUNCTION_KEY_SEQS[e.key] })
+      return
+    }
 
     const named: Record<string, string> = {
       Enter: 'enter',
@@ -823,6 +982,18 @@ class WebTerminalInstance {
     }
   }
 
+  private markFullRedraw(): void {
+    this.needsFullRedraw = true
+    this.scheduleDraw()
+  }
+
+  private markRowsDirty(rows: number[]): void {
+    for (const r of rows) {
+      if (r >= 0) this.dirtyRows.add(r)
+    }
+    this.scheduleDraw()
+  }
+
   private scheduleDraw(): void {
     if (this.rafId !== null || this.disposed) return
     this.rafId = requestAnimationFrame(() => {
@@ -831,108 +1002,134 @@ class WebTerminalInstance {
     })
   }
 
+  private drawSingleRow(
+    ctx: CanvasRenderingContext2D,
+    row: number,
+    w: number,
+    needle: string,
+    normSel: SelectionRange | null,
+  ): void {
+    const s = this.state
+    const y = this.padY + row * this.cellH
+    ctx.fillStyle = this.palette.background
+    ctx.fillRect(0, y, w, this.cellH)
+
+    const line = this.rowAtDisplayIndex(row)
+    if (!line) return
+
+    if (normSel && row >= normSel.startRow && row <= normSel.endRow) {
+      const sCol = row === normSel.startRow ? normSel.startCol : 0
+      const eCol = row === normSel.endRow ? normSel.endCol : s.cols
+      if (eCol > sCol) {
+        ctx.fillStyle = this.palette.selectionBackground
+        ctx.fillRect(this.padX + sCol * this.cellW, y, (eCol - sCol) * this.cellW, this.cellH)
+      }
+    }
+
+    let col = 0
+    let rowPlain = ''
+    for (const run of line.runs) {
+      const flags = run.flags
+      const inverse = Boolean(flags & FLAG_INVERSE)
+      const rawFg = resolveColor(run.fg, this.palette, this.palette.foreground)
+      const rawBg = run.bg !== undefined && run.bg !== null ? resolveColor(run.bg, this.palette, this.palette.background) : null
+      const fg = inverse ? (rawBg ?? this.palette.background) : rawFg
+      const bg = inverse ? rawFg : rawBg
+      const cells = runCellWidth(run)
+      const runW = cells * this.cellW
+      const x = this.padX + col * this.cellW
+
+      if (bg) {
+        ctx.fillStyle = bg
+        ctx.fillRect(x, y, runW, this.cellH)
+      }
+
+      const weight = (flags & FLAG_BOLD) ? '600 ' : ''
+      const italic = (flags & FLAG_ITALIC) ? 'italic ' : ''
+      ctx.font = `${italic}${weight}${this.fontSize}px ${this.fontFamily}`
+      ctx.globalAlpha = (flags & FLAG_DIM) ? 0.58 : 1
+      ctx.fillStyle = fg
+
+      let hasBox = false
+      for (let i = 0; i < run.text.length; i++) {
+        const code = run.text.charCodeAt(i)
+        if (code >= 0x2500 && code <= 0x259F) { hasBox = true; break }
+      }
+      if (hasBox) {
+        let cx = x
+        for (const ch of Array.from(run.text)) {
+          const cw = (flags & FLAG_WIDE) ? this.cellW * 2 : this.cellW
+          if (!drawBoxOrBlockGlyph(ctx, ch, cx, y, cw, this.cellH, fg)) {
+            ctx.fillText(ch, cx, y + 2)
+          }
+          cx += cw
+        }
+      }
+      else {
+        ctx.fillText(run.text, x, y + 2)
+      }
+      ctx.globalAlpha = 1
+
+      if ((flags & FLAG_UNDERLINE) || run.url) {
+        ctx.fillStyle = fg
+        ctx.fillRect(x, y + this.cellH - 2, runW, 1)
+      }
+      if (flags & FLAG_STRIKE) {
+        ctx.fillStyle = fg
+        ctx.fillRect(x, y + Math.floor(this.cellH / 2), runW, 1)
+      }
+      rowPlain += run.text
+      col += cells
+    }
+
+    if (needle) {
+      const absRow = s.scrollbackRowCount - s.scrollOffsetRows + row + 1
+      const isActiveLine = this.activeMatchLine > 0 && absRow === this.activeMatchLine
+      const lower = rowPlain.toLowerCase()
+      let pos = lower.indexOf(needle)
+      while (pos >= 0) {
+        ctx.fillStyle = isActiveLine ? 'rgba(242, 92, 25, 0.62)' : 'rgba(242, 92, 25, 0.28)'
+        ctx.fillRect(this.padX + pos * this.cellW, y, needle.length * this.cellW, this.cellH)
+        pos = lower.indexOf(needle, pos + needle.length)
+      }
+    }
+  }
+
   private draw(): void {
     const dpr = Math.max(1, window.devicePixelRatio || 1)
     const w = this.canvas.width / dpr
     const h = this.canvas.height / dpr
     const ctx = this.ctx
     const s = this.state
+    const full = this.needsFullRedraw || this.connectionState === 'reconnecting' || s.scrollOffsetRows > 0
+    const dirty = this.dirtyRows
+    this.needsFullRedraw = false
+    this.dirtyRows = new Set<number>()
 
     ctx.save()
     ctx.scale(dpr, dpr)
-    ctx.fillStyle = this.palette.background
-    ctx.fillRect(0, 0, w, h)
+    ctx.textBaseline = 'top'
 
     const needle = this.searchQuery.trim().toLowerCase()
     const normSel = this.selection ? normalizeSelection(this.selection) : null
-    ctx.textBaseline = 'top'
-
     const visibleCount = Math.max(s.rows, s.viewportRows.length)
-    for (let row = 0; row < visibleCount; row++) {
-      const line = this.rowAtDisplayIndex(row)
-      if (!line) continue
-      const y = this.padY + row * this.cellH
-      if (y > h) break
 
-      // Selection background highlight
-      if (normSel && row >= normSel.startRow && row <= normSel.endRow) {
-        const sCol = row === normSel.startRow ? normSel.startCol : 0
-        const eCol = row === normSel.endRow ? normSel.endCol : s.cols
-        if (eCol > sCol) {
-          ctx.fillStyle = this.palette.selectionBackground
-          ctx.fillRect(this.padX + sCol * this.cellW, y, (eCol - sCol) * this.cellW, this.cellH)
-        }
+    if (full) {
+      ctx.fillStyle = this.palette.background
+      ctx.fillRect(0, 0, w, h)
+      for (let row = 0; row < visibleCount; row++) {
+        if (this.padY + row * this.cellH > h) break
+        this.drawSingleRow(ctx, row, w, needle, normSel)
       }
-
-      let col = 0
-      let rowPlain = ''
-      for (const run of line.runs) {
-        const flags = run.flags
-        const inverse = Boolean(flags & FLAG_INVERSE)
-        const rawFg = resolveColor(run.fg, this.palette, this.palette.foreground)
-        const rawBg = run.bg !== undefined && run.bg !== null ? resolveColor(run.bg, this.palette, this.palette.background) : null
-        const fg = inverse ? (rawBg ?? this.palette.background) : rawFg
-        const bg = inverse ? rawFg : rawBg
-        const cells = runCellWidth(run)
-        const runW = cells * this.cellW
-        const x = this.padX + col * this.cellW
-
-        if (bg) {
-          ctx.fillStyle = bg
-          ctx.fillRect(x, y, runW, this.cellH)
-        }
-
-        const weight = (flags & FLAG_BOLD) ? '600 ' : ''
-        const italic = (flags & FLAG_ITALIC) ? 'italic ' : ''
-        ctx.font = `${italic}${weight}${this.fontSize}px ${this.fontFamily}`
-        ctx.globalAlpha = (flags & FLAG_DIM) ? 0.58 : 1
-        ctx.fillStyle = fg
-
-        // Draw crisp vector box-drawing glyphs when run contains box/block characters
-        let hasBox = false
-        for (let i = 0; i < run.text.length; i++) {
-          const code = run.text.charCodeAt(i)
-          if (code >= 0x2500 && code <= 0x259F) { hasBox = true; break }
-        }
-        if (hasBox) {
-          let cx = x
-          for (const ch of Array.from(run.text)) {
-            const cw = (flags & FLAG_WIDE) ? this.cellW * 2 : this.cellW
-            if (!drawBoxOrBlockGlyph(ctx, ch, cx, y, cw, this.cellH, fg)) {
-              ctx.fillText(ch, cx, y + 2)
-            }
-            cx += cw
-          }
-        }
-        else {
-          ctx.fillText(run.text, x, y + 2)
-        }
-        ctx.globalAlpha = 1
-
-        if ((flags & FLAG_UNDERLINE) || run.url) {
-          ctx.fillStyle = fg
-          ctx.fillRect(x, y + this.cellH - 2, runW, 1)
-        }
-        if (flags & FLAG_STRIKE) {
-          ctx.fillStyle = fg
-          ctx.fillRect(x, y + Math.floor(this.cellH / 2), runW, 1)
-        }
-        rowPlain += run.text
-        col += cells
-      }
-
-      if (needle) {
-        const lower = rowPlain.toLowerCase()
-        let pos = lower.indexOf(needle)
-        while (pos >= 0) {
-          ctx.fillStyle = 'rgba(242, 92, 25, 0.36)'
-          ctx.fillRect(this.padX + pos * this.cellW, y, needle.length * this.cellW, this.cellH)
-          pos = lower.indexOf(needle, pos + needle.length)
+    }
+    else {
+      for (const row of dirty) {
+        if (row >= 0 && row < visibleCount && this.padY + row * this.cellH <= h) {
+          this.drawSingleRow(ctx, row, w, needle, normSel)
         }
       }
     }
 
-    // Cursor (only when live at bottom)
     if (s.scrollOffsetRows === 0 && s.cursorVisible && (this.cursorBlinkOn || !this.focused || !s.cursorBlink)) {
       const cx = this.padX + s.cursorX * this.cellW
       const cy = this.padY + s.cursorY * this.cellH
@@ -957,7 +1154,6 @@ class WebTerminalInstance {
       }
     }
 
-    // Subtle scrollback thumb when scrolled up
     if (s.scrollbackRowCount > 0 && s.scrollOffsetRows > 0) {
       const total = s.scrollbackRowCount + s.rows
       const trackH = Math.max(24, h - 16)
@@ -970,7 +1166,6 @@ class WebTerminalInstance {
       ctx.fill()
     }
 
-    // Subtle reconnecting pill when socket drops
     if (this.connectionState === 'reconnecting' && this.sessionId) {
       const label = 'Reconnecting to dend…'
       ctx.font = `500 11px -apple-system, BlinkMacSystemFont, sans-serif`

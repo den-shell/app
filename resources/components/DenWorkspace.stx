@@ -16,6 +16,7 @@ import type { BonjourHost } from '../den/platform-bridge'
 import type { PaneLeaf, SplitOrientation, WorkspaceLayout, WorkspaceTab } from '../den/split-tree'
 import {
   denThemeColors,
+  paletteFor,
   resolveTerminalPalette,
   selectedAppearanceMode,
   selectedCompactSidebar,
@@ -25,6 +26,7 @@ import {
   activeTabFrom,
   buildDenAppMenus,
   connectDenEvents,
+  countAttentionSessions,
   denApi,
   setResolvedWsOrigin,
   setResolvedWsToken,
@@ -39,11 +41,14 @@ import {
 import {
   currentColorScheme,
   fetchWsToken,
+  getAppOrigin,
   isNativeDesktop,
   onColorSchemeChange,
+  onCommandKeyHeld,
   onDesktopCommand,
   onDesktopMessage,
   onOpenUrl,
+  openExternalUrl,
   openNewWorkspaceWindow,
   openSettingsWindow,
   parseDenPairUrl,
@@ -105,8 +110,13 @@ const statusNotice = state<string>('')
 const paletteOpen = state<boolean>(false)
 const hostsModalOpen = state<boolean>(false)
 const pairModalOpen = state<boolean>(false)
+const shortcutsOpen = state<boolean>(false)
 const inlineSettingsOpen = state<boolean>(false)
+const inlineSettingsPane = state<string>('general')
 const findOpen = state<boolean>(false)
+const broadcastMode = state<boolean>(false)
+const broadcastDraft = state<string>('')
+const cmdHeld = state<boolean>(false)
 const renamingTabId = state<string>('')
 const renameDraft = state<string>('')
 const pendingPrompt = state<DenPendingPrompt | null>(null)
@@ -126,6 +136,20 @@ const activePane = derived<PaneLeaf | null>(() => {
   if (!t) return null
   return findPane(t.root, t.activePaneId) ?? collectPanes(t.root)[0] ?? null
 })
+
+const activeSession = derived<DenSessionInfo | null>(() => {
+  const p = activePane()
+  if (!p) return null
+  return sessions().find(s => s.id === p.sessionId && (s.hostId || 'local') === (p.hostId || 'local')) ?? null
+})
+
+const activeTabPanes = derived<PaneLeaf[]>(() => {
+  const t = activeTab()
+  return t ? collectPanes(t.root) : []
+})
+
+const activeThemeName = derived<string>(() => paletteFor(effectiveScheme(), themeId())?.name ?? themeId())
+const attentionCount = derived<number>(() => countAttentionSessions(sessions()))
 
 function flash(msg: string): void {
   statusNotice.set(msg)
@@ -326,6 +350,30 @@ function extractRenameValue(ev: unknown): string {
   return String(obj?.target?.value ?? obj?.value ?? '')
 }
 
+function onRenameKeyDown(ev: unknown): void {
+  const e = ev as { key?: string, preventDefault?: () => void } | null
+  if (e?.key === 'Enter') {
+    e.preventDefault?.()
+    void commitRenameTab()
+  }
+  else if (e?.key === 'Escape') {
+    e.preventDefault?.()
+    renamingTabId.set('')
+  }
+}
+
+function onBroadcastKeyDown(ev: unknown): void {
+  const e = ev as { key?: string, preventDefault?: () => void } | null
+  if (e?.key === 'Enter') {
+    e.preventDefault?.()
+    void sendBroadcastCommand()
+  }
+  else if (e?.key === 'Escape') {
+    e.preventDefault?.()
+    broadcastMode.set(false)
+  }
+}
+
 async function commitRenameTab(): Promise<void> {
   const tid = renamingTabId()
   const nextTitle = renameDraft().trim()
@@ -349,7 +397,23 @@ async function openPairModal(): Promise<void> {
 
 function openSettings(pane = 'general'): void {
   if (isNativeDesktop() && openSettingsWindow(pane)) return
+  inlineSettingsPane.set(pane)
   inlineSettingsOpen.set(true)
+}
+
+async function sendBroadcastCommand(): Promise<void> {
+  const text = broadcastDraft()
+  if (!text) return
+  broadcastDraft.set('')
+  const panes = activeTabPanes()
+  await Promise.all(panes.map(p => denApi.sendInput(p.hostId, p.sessionId, `${text}\n`).catch(() => {})))
+  flash(`Broadcasted to ${panes.length} pane${panes.length === 1 ? '' : 's'}`)
+}
+
+function exportSessionTranscript(hostId: string, sessionId: string): void {
+  const url = `${getAppOrigin()}/api/terminal/sessions/${encodeURIComponent(sessionId)}/export?hostId=${encodeURIComponent(hostId)}`
+  openExternalUrl(url)
+  flash('Exporting transcript…')
 }
 
 async function handleCommand(id: string): Promise<void> {
@@ -365,11 +429,18 @@ async function handleCommand(id: string): Promise<void> {
   if (id === 'tab:move-left') return moveActiveTab(-1)
   if (id === 'tab:move-right') return moveActiveTab(1)
   if (id === 'pane:find') return void findOpen.set(!findOpen())
+  if (id === 'pane:broadcast') {
+    const next = !broadcastMode()
+    broadcastMode.set(next)
+    flash(next ? `Broadcast input ON (${activeTabPanes().length} panes)` : 'Broadcast input OFF')
+    return
+  }
   if (id === 'palette:open') return void paletteOpen.set(!paletteOpen())
   if (id === 'view:activity') return void activityMode.set(!activityMode())
   if (id === 'host:add') return void hostsModalOpen.set(true)
   if (id === 'pair:open') return openPairModal()
   if (id === 'settings:open') return openSettings('general')
+  if (id === 'shortcuts:open') return void shortcutsOpen.set(!shortcutsOpen())
   if (id === 'workspace:save') {
     await denApi.saveWorkspace().catch(() => {})
     flash('Workspace saved to dend')
@@ -402,6 +473,7 @@ async function handleCommand(id: string): Promise<void> {
   const pane = activePane()
   if (pane) {
     if (id === 'session:clear') return void denApi.clearSession(pane.hostId, pane.sessionId, false).catch(() => {})
+    if (id === 'session:export') return exportSessionTranscript(pane.hostId, pane.sessionId)
     if (id === 'session:restart') return void denApi.restartSession(pane.hostId, pane.sessionId).catch(() => {})
     if (id === 'session:pin') {
       const curS = sessions().find(s => s.id === pane.sessionId && (s.hostId || 'local') === pane.hostId)
@@ -433,6 +505,8 @@ const paletteCommands = derived<DenCommandItem[]>(() => {
     { id: 'cmd-move-tab-r', title: 'Move Active Tab Right', shortcut: '⌘⇧]', category: 'Layout', run: () => moveActiveTab(1) },
     { id: 'cmd-activity', title: activityMode() ? 'Switch to Sessions View' : 'Switch to Activity Mode', shortcut: '⌘.', category: 'View', run: () => handleCommand('view:activity') },
     { id: 'cmd-find', title: 'Find in Terminal Scrollback', shortcut: '⌘F', category: 'Session', run: () => handleCommand('pane:find') },
+    { id: 'cmd-broadcast', title: broadcastMode() ? 'Stop Broadcast Input' : 'Broadcast Input to All Panes in Tab', shortcut: '⌥⌘I', category: 'Layout', run: () => handleCommand('pane:broadcast') },
+    { id: 'cmd-export', title: 'Export Active Terminal Transcript (.txt)', category: 'Session', run: () => handleCommand('session:export') },
     { id: 'cmd-clear', title: 'Clear Active Terminal', shortcut: '⇧⌘K', category: 'Session', run: () => handleCommand('session:clear') },
     { id: 'cmd-restart', title: 'Restart Active Session', category: 'Session', run: () => handleCommand('session:restart') },
     { id: 'cmd-pin', title: 'Pin / Unpin Active Session', category: 'Session', run: () => handleCommand('session:pin') },
@@ -440,7 +514,9 @@ const paletteCommands = derived<DenCommandItem[]>(() => {
     { id: 'cmd-pair', title: 'Pair Phone or Browser (QR / den://)…', category: 'Host', run: () => handleCommand('pair:open') },
     { id: 'cmd-save', title: 'Save Workspace Snapshot', shortcut: '⌘S', category: 'Workspace', run: () => handleCommand('workspace:save') },
     { id: 'cmd-restore', title: 'Restore Workspace Snapshot', shortcut: '⇧⌘R', category: 'Workspace', run: () => handleCommand('workspace:restore') },
+    { id: 'cmd-snippets', title: 'Manage Saved Command Snippets…', category: 'Snippet', run: () => openSettings('snippets') },
     { id: 'cmd-themes', title: 'Browse 41 Rex Themes…', shortcut: '⌘,', category: 'View', run: () => openSettings('themes') },
+    { id: 'cmd-shortcuts', title: 'Keyboard Shortcuts Cheatsheet', shortcut: '⌘/', category: 'View', run: () => handleCommand('shortcuts:open') },
   ]
   const sessCmds: DenCommandItem[] = sessions().map(s => ({
     id: `jump-${s.hostId}:${s.id}`,
@@ -455,6 +531,10 @@ const paletteCommands = derived<DenCommandItem[]>(() => {
     subtitle: 'Send snippet to active pane',
     category: 'Snippet',
     run: () => {
+      if (broadcastMode()) {
+        void Promise.all(activeTabPanes().map(p => denApi.sendInput(p.hostId, p.sessionId, `${cmd}\n`).catch(() => {})))
+        return
+      }
       const p = activePane()
       if (p) void denApi.sendInput(p.hostId, p.sessionId, `${cmd}\n`).catch(() => {})
     },
@@ -473,7 +553,9 @@ const sharedActions: DenSharedActions = {
   closeHosts: () => hostsModalOpen.set(false),
   openPair: () => openPairModal(),
   closePair: () => pairModalOpen.set(false),
-  openSettings: () => openSettings('general'),
+  openSettings: (pane?: string) => openSettings(pane || 'general'),
+  openShortcuts: () => shortcutsOpen.set(true),
+  closeShortcuts: () => shortcutsOpen.set(false),
   splitPane,
   closePane,
   focusPane,
@@ -502,14 +584,19 @@ const sharedActions: DenSharedActions = {
     await denApi.killSession(session.hostId || 'local', session.id, true).catch(() => {})
     await refreshAll(false)
   },
+  signalSession: async (hostId: string, sessionId: string, sig: 'INT' | 'TERM') => {
+    await denApi.signalSession(hostId, sessionId, sig).catch(() => {})
+    flash(`Sent SIG${sig}`)
+  },
+  exportTranscript: exportSessionTranscript,
   closeFind: () => findOpen.set(false),
-  searchPane: async (hostId: string, sessionId: string, q: string) => {
+  searchPaneMatches: async (hostId: string, sessionId: string, q: string) => {
     try {
       const res = await denApi.searchSession(hostId, sessionId, q)
-      return Array.isArray(res?.matches) ? res.matches.length : 0
+      return Array.isArray(res?.matches) ? res.matches : []
     }
     catch {
-      return 0
+      return []
     }
   },
   pasteToPane: (hostId: string, sessionId: string, text: string) => {
@@ -557,6 +644,7 @@ let stopScheme = () => {}
 let stopCmd = () => {}
 let stopMsg = () => {}
 let stopBonjour = () => {}
+let stopCmdHeld = () => {}
 let stopOpenUrl = () => {}
 let stopWebKeys = () => {}
 
@@ -622,9 +710,13 @@ onMount(async () => {
     else if (msg.type === 'den:prefs' && msg.prefs && typeof msg.prefs === 'object') {
       prefs.set({ ...prefs(), ...(msg.prefs as Partial<DenPreferences>) })
     }
+    else if (msg.type === 'den:snippets' && Array.isArray(msg.snippets)) {
+      snippets.set(msg.snippets.map(String))
+    }
   })
 
   stopBonjour = startBonjourDiscovery((list) => bonjourHosts.set(list))
+  stopCmdHeld = onCommandKeyHeld((held) => cmdHeld.set(held))
 
   stopOpenUrl = onOpenUrl(async (rawUrl) => {
     const parsed = parseDenPairUrl(rawUrl)
@@ -642,9 +734,11 @@ onMount(async () => {
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Meta') { cmdHeld.set(true); return }
       if (!(e.metaKey || e.ctrlKey)) {
         if (e.key === 'Escape') {
           if (paletteOpen()) paletteOpen.set(false)
+          else if (shortcutsOpen()) shortcutsOpen.set(false)
           else if (findOpen()) findOpen.set(false)
           else if (hostsModalOpen()) hostsModalOpen.set(false)
           else if (pairModalOpen()) pairModalOpen.set(false)
@@ -662,6 +756,8 @@ onMount(async () => {
       else if (k === '.') { e.preventDefault(); void handleCommand('view:activity') }
       else if (k === 'f') { e.preventDefault(); void handleCommand('pane:find') }
       else if (k === ',') { e.preventDefault(); void handleCommand('settings:open') }
+      else if (k === '/' || k === '?') { e.preventDefault(); void handleCommand('shortcuts:open') }
+      else if (k === 'i' && e.altKey) { e.preventDefault(); void handleCommand('pane:broadcast') }
       else if (k === ']' && !e.shiftKey) { e.preventDefault(); void handleCommand('pane:next') }
       else if (k === '[' && !e.shiftKey) { e.preventDefault(); void handleCommand('pane:prev') }
       else if (k === ']' && e.shiftKey) { e.preventDefault(); void handleCommand('tab:move-right') }
@@ -670,12 +766,19 @@ onMount(async () => {
       else if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); nudgeSplitRatio(-0.06) }
       else if (k === 's') { e.preventDefault(); void handleCommand('workspace:save') }
       else if (k === 'r' && e.shiftKey) { e.preventDefault(); void handleCommand('workspace:restore') }
+      else if (k === '=' || k === '+') { e.preventDefault(); void handleCommand('font:larger') }
+      else if (k === '-') { e.preventDefault(); void handleCommand('font:smaller') }
+      else if (k === '0') { e.preventDefault(); void handleCommand('font:reset') }
       else if (k >= '1' && k <= '9') {
         const idx = Number(k) - 1
         const tab = layout().tabs[idx]
         if (tab) { e.preventDefault(); commitLayout({ ...layout(), activeTabId: tab.id }) }
       }
     }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Meta') cmdHeld.set(false)
+    }
+    const onWindowBlur = () => cmdHeld.set(false)
     const onSplitResize = (e: Event) => {
       const detail = (e as CustomEvent<{ splitId?: string, ratio?: number }>).detail
       const tab = activeTab()
@@ -686,9 +789,13 @@ onMount(async () => {
       commitLayout({ ...cur, tabs: cur.tabs.map(t => t.id === tab.id ? { ...tab, root: nextRoot } : t) })
     }
     window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onWindowBlur)
     window.addEventListener('den:split-resize', onSplitResize)
     stopWebKeys = () => {
       window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onWindowBlur)
       window.removeEventListener('den:split-resize', onSplitResize)
     }
   }
@@ -701,6 +808,7 @@ onDestroy(() => {
   stopCmd()
   stopMsg()
   stopBonjour()
+  stopCmdHeld()
   stopOpenUrl()
   stopWebKeys()
 })
@@ -713,7 +821,7 @@ onDestroy(() => {
 >
   <DenSettingsPanel
     :if="inlineSettingsOpen()"
-    :initialPane="'general'"
+    :initialPane="inlineSettingsPane()"
     :onClose="() => inlineSettingsOpen.set(false)"
   />
 
@@ -748,7 +856,7 @@ onDestroy(() => {
           </Pressable>
           <ScrollView horizontal class="flex flex-1 flex-row gap-1 items-center min-w-0">
             <View
-              :for="tab in layout().tabs"
+              :for="(tab, tabIdx) in layout().tabs"
               :key="tab.id"
               class="flex flex-row gap-1 items-center px-2 py-1 rounded-md"
               :style="{ backgroundColor: tab.id === layout().activeTabId ? theme().surfaceBg : 'transparent' }"
@@ -759,6 +867,7 @@ onDestroy(() => {
                   :style="{ backgroundColor: theme().mutedBg, color: theme().text }"
                   :value="renameDraft()"
                   @input="renameDraft.set(extractRenameValue($event))"
+                  @keydown="onRenameKeyDown($event)"
                   @blur="commitRenameTab()"
                   testID="den-tab-rename-input"
                 />
@@ -772,6 +881,12 @@ onDestroy(() => {
                 @click="commitLayout({ ...layout(), activeTabId: tab.id })"
                 @dblclick="startRenameTab(tab)"
               >
+                <Text
+                  :if="cmdHeld() && tabIdx < 9"
+                  class="px-1 font-mono text-[9px] rounded"
+                  :style="{ backgroundColor: theme().accentSolid, color: '#ffffff' }"
+                  :text="'⌘' + (tabIdx + 1)"
+                />
                 <Text class="max-w-[140px] font-medium text-[11px] truncate" :style="{ color: tab.id === layout().activeTabId ? theme().text : theme().textSecondary }" :text="tab.title" />
                 <Text
                   :if="collectPanes(tab.root).length > 1"
@@ -784,6 +899,14 @@ onDestroy(() => {
                 <Text class="text-[9px]" :style="{ color: theme().textSecondary }" :text="'×'" />
               </Pressable>
             </View>
+            <Pressable
+              class="px-2 py-1 rounded-md"
+              :style="{ backgroundColor: theme().mutedBg }"
+              @click="createNewSessionTab()"
+              testID="den-tab-add"
+            >
+              <Text class="text-[11px]" :style="{ color: theme().textSecondary }" :text="'+'" />
+            </Pressable>
           </ScrollView>
         </View>
 
@@ -794,6 +917,31 @@ onDestroy(() => {
             <Text class="text-[10px]" :style="{ color: theme().textSecondary }" :text="connected() ? 'dend live' : 'connecting'" />
           </View>
         </View>
+      </View>
+
+      <!-- Broadcast Input Bar (⌥⌘I) -->
+      <View
+        :if="broadcastMode()"
+        class="flex flex-row gap-2 items-center shrink-0 px-3 py-1.5"
+        :style="{ backgroundColor: theme().accentContainer, borderBottomWidth: '1px', borderBottomColor: theme().accentBorder }"
+        testID="den-broadcast-bar"
+      >
+        <Text class="shrink-0 font-semibold text-[10px] tracking-wider uppercase" :style="{ color: theme().accent }" :text="'Broadcast · ' + activeTabPanes().length + ' panes'" />
+        <TextInput
+          class="flex-1 px-2.5 py-1 font-mono text-[11px] rounded"
+          :style="{ backgroundColor: theme().surfaceBg, color: theme().text }"
+          placeholder="Type command to send to every pane in this tab…"
+          :value="broadcastDraft()"
+          @input="broadcastDraft.set(extractRenameValue($event))"
+          @keydown="onBroadcastKeyDown($event)"
+          testID="den-broadcast-input"
+        />
+        <Pressable class="px-2.5 py-1 rounded" :style="{ backgroundColor: theme().accentSolid }" @click="sendBroadcastCommand()">
+          <Text class="font-medium text-[10px] text-white" :text="'Send All'" />
+        </Pressable>
+        <Pressable class="px-2 py-1 rounded" @click="broadcastMode.set(false)">
+          <Text class="text-[10px]" :style="{ color: theme().textSecondary }" :text="'Stop'" />
+        </Pressable>
       </View>
 
       <DenSplitStage
@@ -844,6 +992,32 @@ onDestroy(() => {
           <Text class="font-mono text-[11px]" :style="{ color: theme().text }" :text="'/'" />
         </Pressable>
       </View>
+      <!-- Bottom Diagnostics & Quick-Control Status Bar -->
+      <View
+        :if="mode() !== 'mobile'"
+        class="flex flex-row gap-3 items-center justify-between shrink-0 px-3 py-1"
+        :style="{ backgroundColor: theme().sidebarBg, borderTopWidth: '1px', borderTopColor: theme().border }"
+        testID="den-status-bar"
+      >
+        <View class="flex flex-row gap-2.5 items-center">
+          <Text class="font-mono text-[10px]" :style="{ color: theme().textSecondary }" :text="(activePane()?.hostId || 'local') + (activeSession() ? (' · ' + activeSession()!.cols + '×' + activeSession()!.rows) : '')" />
+          <Pressable :if="attentionCount() > 0" class="px-1.5 py-0.5 rounded" :style="{ backgroundColor: theme().accentContainer }" @click="activityMode.set(true)">
+            <Text class="font-medium text-[10px]" :style="{ color: theme().accent }" :text="attentionCount() + ' attention'" />
+          </Pressable>
+          <Pressable class="px-1.5 py-0.5 rounded" :style="{ backgroundColor: broadcastMode() ? theme().accentSolid : 'transparent' }" @click="handleCommand('pane:broadcast')">
+            <Text class="text-[10px]" :style="{ color: broadcastMode() ? '#ffffff' : theme().textSecondary }" :text="broadcastMode() ? 'Broadcast ON' : 'Broadcast ⌥⌘I'" />
+          </Pressable>
+        </View>
+        <View class="flex flex-row gap-2.5 items-center">
+          <Pressable @click="openSettings('themes')">
+            <Text class="text-[10px]" :style="{ color: theme().textSecondary }" :text="activeThemeName()" />
+          </Pressable>
+          <Text class="font-mono text-[10px]" :style="{ color: theme().textSecondary }" :text="(prefs().fontSize || 13) + 'pt'" />
+          <Pressable @click="shortcutsOpen.set(true)">
+            <Text class="text-[10px]" :style="{ color: theme().textSecondary }" :text="'Shortcuts ⌘/'" />
+          </Pressable>
+        </View>
+      </View>
     </View>
   </View>
 
@@ -864,6 +1038,11 @@ onDestroy(() => {
   <DenPairModal
     :open="pairModalOpen()"
     :pairInfo="pairInfo()"
+    :theme="theme()"
+    :actions="sharedActions"
+  />
+  <DenShortcutsModal
+    :open="shortcutsOpen()"
     :theme="theme()"
     :actions="sharedActions"
   />

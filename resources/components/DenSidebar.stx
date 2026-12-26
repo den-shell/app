@@ -3,7 +3,7 @@ import type { DenThemeColors } from '../den/appearance'
 import type { DenHostStatus, DenSessionInfo, DenSharedActions } from '../den/den-client'
 import type { BonjourHost } from '../den/platform-bridge'
 import type { SplitNode, WorkspaceTab } from '../den/split-tree'
-import { activityColorFor, activityLabelFor, groupSessionsByActivity, shortCwd } from '../den/den-client'
+import { activityColorFor, activityLabelFor, countAttentionSessions, groupSessionsByActivity, shortCwd } from '../den/den-client'
 
 const theme = useReactiveProp<Partial<DenThemeColors>>('theme', {})
 const sessions = useReactiveProp<DenSessionInfo[]>('sessions', [])
@@ -17,13 +17,28 @@ const compact = useReactiveProp<boolean>('compact', false)
 const actions = useReactiveProp<Partial<DenSharedActions>>('actions', {})
 
 const hoveredId = state<string>('')
+const filterQuery = state<string>('')
 
 const visibleSessions = derived(() => {
   const list = sessions() ?? []
   const hostFilter = selectedHostId()
-  if (!hostFilter || hostFilter === 'all') return list
-  return list.filter(s => (s.hostId || 'local') === hostFilter)
+  const q = filterQuery().trim().toLowerCase()
+  return list.filter((s) => {
+    if (hostFilter && hostFilter !== 'all' && (s.hostId || 'local') !== hostFilter) return false
+    if (!q) return true
+    const hay = `${s.name || ''} ${s.id} ${s.cwd || ''} ${s.hostId || ''} ${s.preview || ''}`.toLowerCase()
+    return hay.includes(q)
+  })
 })
+
+const pinnedSessions = derived(() => visibleSessions().filter(s => s.pinned))
+const regularSessions = derived(() => visibleSessions().filter(s => !s.pinned))
+const attentionCount = derived(() => countAttentionSessions(sessions() ?? []))
+
+function extractFilterValue(ev: unknown): string {
+  const obj = ev as { target?: { value?: string }, value?: string } | null
+  return String(obj?.target?.value ?? obj?.value ?? '')
+}
 
 const activityGroups = derived(() => groupSessionsByActivity(visibleSessions()))
 const hoveredSession = derived<DenSessionInfo | null>(() => {
@@ -103,9 +118,18 @@ function openSession(s: DenSessionInfo): void {
         @click="actions()?.setActivityMode?.(true)"
         testID="den-mode-activity"
       >
-        <Text class="font-medium text-[11px]" :style="{ color: activityMode() ? (theme()?.text || '#f5efe8') : (theme()?.textSecondary || '#a89f96') }" :text="'Activity ⌘.'" />
+        <Text class="font-medium text-[11px]" :style="{ color: activityMode() ? (theme()?.text || '#f5efe8') : (theme()?.textSecondary || '#a89f96') }" :text="attentionCount() > 0 ? ('Activity · ' + attentionCount()) : 'Activity ⌘.'" />
       </Pressable>
     </View>
+
+    <TextInput
+      class="px-2.5 py-1 text-[11px] rounded-md"
+      :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.05)', color: theme()?.text || '#f5efe8' }"
+      placeholder="Filter sessions…"
+      :value="filterQuery()"
+      @input="filterQuery.set(extractFilterValue($event))"
+      testID="den-sidebar-filter"
+    />
 
     <ScrollView horizontal class="flex flex-row gap-1.5 py-0.5">
       <Pressable
@@ -130,8 +154,33 @@ function openSession(s: DenSessionInfo): void {
 
   <ScrollView class="flex-1 px-2 py-1">
     <View :if="!activityMode()" class="flex flex-col gap-1">
+      <View :if="pinnedSessions().length > 0" class="flex flex-col gap-1 mb-2">
+        <Text class="px-2 font-semibold text-[10px] tracking-wider uppercase" :style="{ color: theme()?.accent || '#ff8c4c' }" :text="'★ Pinned'" />
+        <Pressable
+          :for="session in pinnedSessions()"
+          :key="'pin-' + session.hostId + ':' + session.id"
+          class="flex flex-col gap-1 px-2.5 py-2 rounded-lg"
+          :style="{ backgroundColor: isActiveSession(session) ? (theme()?.accentContainer || 'rgba(242,92,25,0.16)') : 'transparent', borderWidth: '1px', borderColor: isActiveSession(session) ? (theme()?.accentBorder || 'rgba(242,92,25,0.3)') : 'transparent' }"
+          @click="openSession(session)"
+          @mouseenter="hoveredId.set(session.hostId + ':' + session.id)"
+          @mouseleave="hoveredId.set('')"
+        >
+          <View class="flex flex-row gap-2 items-center justify-between">
+            <View class="flex flex-1 flex-row gap-2 items-center min-w-0">
+              <View class="shrink-0 h-2 w-2 rounded-full" :style="{ backgroundColor: activityColorFor(session) }" />
+              <Text class="font-medium text-[12px] truncate" :style="{ color: theme()?.text || '#f5efe8' }" :text="session.name || session.id" />
+            </View>
+            <Text class="text-[10px]" :style="{ color: theme()?.accent || '#ff8c4c' }" :text="'★'" />
+          </View>
+          <View class="flex flex-row gap-2 items-center justify-between pl-4">
+            <Text class="text-[10px] truncate" :style="{ color: theme()?.textSecondary || '#9c9288' }" :text="shortCwd(session.cwd)" />
+            <Text :if="session.hostId && session.hostId !== 'local'" class="px-1.5 py-0.5 text-[9px] rounded" :style="{ backgroundColor: theme()?.mutedBg || 'rgba(255,255,255,0.06)', color: theme()?.textSecondary || '#9c9288' }" :text="hostBadgeText(session.hostId)" />
+          </View>
+        </Pressable>
+      </View>
+
       <Pressable
-        :for="session in visibleSessions()"
+        :for="session in regularSessions()"
         :key="session.hostId + ':' + session.id"
         class="flex flex-col gap-1 px-2.5 py-2 rounded-lg"
         :style="{ backgroundColor: isActiveSession(session) ? (theme()?.accentContainer || 'rgba(242,92,25,0.16)') : 'transparent', borderWidth: '1px', borderColor: isActiveSession(session) ? (theme()?.accentBorder || 'rgba(242,92,25,0.3)') : 'transparent' }"

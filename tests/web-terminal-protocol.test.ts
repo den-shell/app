@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'bun:test'
 import {
   applyRunsFrame,
+  applyRunsFrameDetailed,
   createInitialTerminalFrameState,
   extractSelectedText,
+  findUrlAtColumn,
   parseRunsRow,
   runCellWidth,
 } from '../resources/den/web-terminal-canvas'
@@ -84,5 +86,37 @@ describe('Web Canvas dend runs wire protocol parity', () => {
     ]
     const text = extractSelectedText(rows, { startRow: 0, startCol: 0, endRow: 2, endCol: 4 })
     expect(text).toBe('hello-world\nnext')
+  })
+
+  it('tracks minimal dirty rows on incremental patch for partial canvas redraws', () => {
+    const st = createInitialTerminalFrameState()
+    const snap = applyRunsFrameDetailed(st, {
+      type: 'snapshot',
+      seq: 1,
+      lines: [
+        { w: false, r: [['row0', null, null, 0]] },
+        { w: false, r: [['row1', null, null, 0]] },
+        { w: false, r: [['row2', null, null, 0]] },
+      ],
+      session: { cursor: { x: 0, y: 1, visible: true } },
+    })
+    expect(snap.fullRedraw).toBe(true)
+
+    const patch = applyRunsFrameDetailed(st, {
+      type: 'patch',
+      seq: 2,
+      total: 3,
+      patches: [[1, { w: false, r: [['row1 edited', null, null, 0]] }]],
+      session: { cursor: { x: 11, y: 1, visible: true } },
+    })
+    expect(patch.fullRedraw).toBe(false)
+    expect(patch.dirtyRows).toEqual([1])
+  })
+
+  it('detects plain-text HTTP(S) URLs for Cmd/Ctrl+click auto-linking', () => {
+    const line = 'Server ready at https://github.com/den-shell/app, docs at http://127.0.0.1:47921/settings.'
+    expect(findUrlAtColumn(line, 20)).toBe('https://github.com/den-shell/app')
+    expect(findUrlAtColumn(line, 65)).toBe('http://127.0.0.1:47921/settings')
+    expect(findUrlAtColumn(line, 2)).toBeNull()
   })
 })

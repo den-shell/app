@@ -102,6 +102,12 @@ export interface DenPreferences {
   activityModeDefault: boolean
 }
 
+export interface DenSearchMatch {
+  line: number
+  col: number
+  text: string
+}
+
 export interface DenSharedActions {
   newSession: (hostOverride?: string) => void | Promise<void>
   selectSession: (session: DenSessionInfo) => void
@@ -113,7 +119,9 @@ export interface DenSharedActions {
   closeHosts: () => void
   openPair: () => void | Promise<void>
   closePair: () => void
-  openSettings: () => void
+  openSettings: (pane?: string) => void
+  openShortcuts: () => void
+  closeShortcuts: () => void
   splitPane: (paneId: string | undefined, orientation: 'horizontal' | 'vertical') => void | Promise<void>
   closePane: (paneId?: string) => void
   focusPane: (paneId?: string) => void
@@ -124,8 +132,10 @@ export interface DenSharedActions {
   pinSession: (session: DenSessionInfo) => Promise<void>
   restartSession: (session: DenSessionInfo) => Promise<void>
   killSession: (session: DenSessionInfo) => Promise<void>
+  signalSession: (hostId: string, sessionId: string, sig: 'INT' | 'TERM') => Promise<void>
+  exportTranscript: (hostId: string, sessionId: string) => void
   closeFind: () => void
-  searchPane: (hostId: string, sessionId: string, q: string) => Promise<number>
+  searchPaneMatches: (hostId: string, sessionId: string, q: string) => Promise<DenSearchMatch[]>
   pasteToPane: (hostId: string, sessionId: string, text: string) => void
   dropFilesOnPane: (hostId: string, sessionId: string, paths: string[]) => Promise<void>
   addHost: (payload: Partial<DenSavedHost> & { token?: string }) => Promise<void>
@@ -135,6 +145,41 @@ export interface DenSharedActions {
   sendMobileKey: (key: string, mods?: { ctrl?: boolean, alt?: boolean, shift?: boolean, super?: boolean }) => void
   sendMobileText: (text: string) => void
 }
+
+export const DEN_SHORTCUT_GROUPS: ReadonlyArray<{ title: string, items: ReadonlyArray<{ keys: string, label: string }> }> = [
+  {
+    title: 'Sessions & Tabs',
+    items: [
+      { keys: '⌘T', label: 'New Den session tab' },
+      { keys: '⌘W', label: 'Close active pane or tab' },
+      { keys: '⌘1 – ⌘9', label: 'Jump to tab 1–9 (hold ⌘ to preview)' },
+      { keys: '⌘⇧[ / ⌘⇧]', label: 'Move active tab left / right' },
+      { keys: 'Double-click tab', label: 'Rename active tab & session' },
+      { keys: '⌘N', label: 'Open synced new window' },
+    ],
+  },
+  {
+    title: 'Split Panes & Broadcast',
+    items: [
+      { keys: '⌘D / ⇧⌘D', label: 'Split pane right / down' },
+      { keys: '⌘⇧↩', label: 'Toggle zoom active pane' },
+      { keys: '⌘[ / ⌘]', label: 'Focus previous / next pane' },
+      { keys: '⌥⌘← / ⌥⌘→', label: 'Narrow / widen split pane (or drag divider)' },
+      { keys: '⌥⌘I', label: 'Toggle Broadcast Input to all panes in tab' },
+    ],
+  },
+  {
+    title: 'Search, Activity & Workspace',
+    items: [
+      { keys: '⌘K', label: 'Command Palette (commands, sessions, snippets)' },
+      { keys: '⌘.', label: 'Toggle Activity Mode (OSC 7501 / 9;4)' },
+      { keys: '⌘F', label: 'Find in terminal scrollback (Prev / Next)' },
+      { keys: '⇧⌘K', label: 'Clear terminal scrollback' },
+      { keys: '⌘S / ⇧⌘R', label: 'Save / Restore dend workspace snapshot' },
+      { keys: '⌘, / ⌘/', label: 'Settings & 41 Themes / Shortcut Cheatsheet' },
+    ],
+  },
+]
 
 export interface DenCommandItem {
   id: string
@@ -497,8 +542,10 @@ export function buildDenAppMenus(viewItems: ReadonlyArray<object> = []): Array<R
         { id: 'palette:open', label: 'Command Palette…', shortcut: 'Cmd+K' },
         { id: 'view:activity', label: 'Toggle Activity Mode', shortcut: 'Cmd+.' },
         { id: 'pane:find', label: 'Find in Terminal…', shortcut: 'Cmd+F' },
+        { id: 'pane:broadcast', label: 'Toggle Broadcast Input', shortcut: 'Cmd+Alt+I' },
         { id: 'sep-sess-1', label: '', separator: true },
         { id: 'session:clear', label: 'Clear Scrollback', shortcut: 'Cmd+Shift+K' },
+        { id: 'session:export', label: 'Export Transcript…' },
         { id: 'session:restart', label: 'Restart Session' },
         { id: 'session:pin', label: 'Pin / Unpin Session' },
         { id: 'sep-sess-2', label: '', separator: true },
@@ -525,6 +572,7 @@ export function buildDenAppMenus(viewItems: ReadonlyArray<object> = []): Array<R
       label: 'Den',
       items: [
         { id: 'settings:open', label: 'Settings…', shortcut: 'Cmd+,' },
+        { id: 'shortcuts:open', label: 'Keyboard Shortcuts…', shortcut: 'Cmd+/' },
       ],
     },
   ]
