@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -148,6 +149,68 @@ describe('Den NativeAgent integration', () => {
     expect(exportRes.status).toBe(200)
     expect(exportRes.headers.get('content-disposition')).toContain('attachment; filename="den-')
     expect(await exportRes.text()).toContain('DEN_LIVE_OK')
+
+    // Verify live resize & input over HTTP control plane
+    const resizeRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}/resize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cols: 100, rows: 30 }),
+    })
+    expect(resizeRes.status).toBe(200)
+
+    const inputRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}/input`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'echo ok\n' }),
+    })
+    expect(inputRes.status).toBe(200)
+
+    // Verify live `ui_prompt` -> `/ws/events` -> `POST /api/terminal/ui-reply` round-trip!
+    const promptRoundTrip = await new Promise<{ promptTitle: string, replyValue: string }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${server!.port}/ws/events`)
+      const timer = setTimeout(() => { ws.close(); reject(new Error('ui_prompt round-trip timeout')) }, 4000)
+      let reqSock: ReturnType<typeof createConnection> | null = null
+      let gotPromptTitle = ''
+
+      ws.onmessage = async (ev) => {
+        const msg = JSON.parse(String(ev.data)) as Record<string, any>
+        if (msg.type === 'init') {
+          // Send `ui_prompt` directly over Unix socket like `den session ui-input`
+          reqSock = createConnection(sockPath, () => {
+            reqSock!.write(`${JSON.stringify({ op: 'ui_prompt', kind: 'input', title: 'Deploy Env?', placeholder: 'prod', req_id: 7 })}\n`)
+          })
+          let buf = ''
+          reqSock.on('data', (chunk) => {
+            buf += chunk.toString('utf8')
+            for (const line of buf.split('\n')) {
+              if (!line.trim()) continue
+              try {
+                const parsed = JSON.parse(line) as Record<string, any>
+                if (parsed.type === 'ui_reply' || parsed.value === 'staging') {
+                  clearTimeout(timer)
+                  reqSock?.destroy()
+                  ws.close()
+                  resolve({ promptTitle: gotPromptTitle, replyValue: String(parsed.value ?? '') })
+                }
+              }
+              catch {}
+            }
+          })
+        }
+        else if (msg.type === 'ui_prompt' && typeof msg.prompt_id === 'string') {
+          gotPromptTitle = String(msg.title || '')
+          await fetch(`${base}/api/terminal/ui-reply`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hostId: 'local', prompt_id: msg.prompt_id, value: 'staging' }),
+          })
+        }
+      }
+      ws.onerror = (err) => { clearTimeout(timer); reqSock?.destroy(); reject(err) }
+    })
+
+    expect(promptRoundTrip.promptTitle).toBe('Deploy Env?')
+    expect(promptRoundTrip.replyValue).toBe('staging')
 
     const killRes = await fetch(`${base}/api/terminal/sessions/${encodeURIComponent(session.id)}?force=1`, { method: 'DELETE' })
     expect(killRes.status).toBe(200)
