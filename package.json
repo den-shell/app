@@ -69,6 +69,7 @@
   },
   "dependencies": {
     "@stacksjs/stx": "0.2.1089",
+    "craft-native": "^0.0.613",
     "stacks": "^0.76.14",
     "@stacksjs/env": "^0.76.14",
     "@stacksjs/path": "^0.76.14",

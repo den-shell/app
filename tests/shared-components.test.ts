@@ -60,4 +60,14 @@ describe('Shared STX component architecture (Web + macOS + iOS)', () => {
     expect(deps.has(join(RESOURCES, 'components/DenSidebar.stx'))).toBe(true)
     expect(deps.has(join(RESOURCES, 'components/DenPane.stx'))).toBe(true)
   }, 30_000)
+
+  it('ships CraftMacTerminalView (zero WebKit) and Bonjour discovery via published craft-native', () => {
+    const swiftPath = join(ROOT, 'node_modules/craft-native/dist/macos/templates/CraftMacTerminal.swift')
+    const swift = readFileSync(swiftPath, 'utf8')
+    expect(swift).toContain('class CraftMacTerminalView')
+    expect(swift).toContain('CraftMacBonjourBrowser')
+    expect(swift).toContain('URLSessionWebSocketTask')
+    expect(swift).not.toContain('WKWebView')
+    expect(swift).not.toContain('import WebKit')
+  })
 })
